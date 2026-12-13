@@ -1,0 +1,9 @@
+services:
+  cat-learn-backend:
+    build: .
+    container_name: cat-learn-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-3000}:3000"

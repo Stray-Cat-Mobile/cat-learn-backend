@@ -1,0 +1,466 @@
+import 'dotenv/config';
+import express from 'express';
+import { GoogleGenAI, Type } from '@google/genai';
+import {
+  MongoDisconnectedError,
+  closeMongo,
+  connectMongo,
+  getCurriculumBundle,
+  getMongoHealth,
+  getOrCreateProfileBootstrap,
+  syncCurriculumBundle,
+  upsertGrammarPointInCurriculum,
+  upsertProfileBackup,
+} from './mongo.js';
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+
+app.use(express.json({ limit: '5mb' }));
+
+function resolveAllowedOrigin(requestOrigin: string | undefined): string {
+  const configured = (process.env.CORS_ORIGIN || '*').trim();
+  if (!configured || configured === '*') {
+    return '*';
+  }
+  const allowList = configured
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  if (requestOrigin && allowList.includes(requestOrigin)) {
+    return requestOrigin;
+  }
+  return allowList[0] || '*';
+}
+
+app.use((req, res, next) => {
+  const allowedOrigin = resolveAllowedOrigin(req.header('Origin'));
+  res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Profile-Id, Authorization');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
+function getGeminiClient(overrideKey?: string): GoogleGenAI {
+  const apiKey = (overrideKey || '').trim() || (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured on the backend server. Set GEMINI_API_KEY in .env or add a key in app Settings.'
+    );
+  }
+  return new GoogleGenAI({ apiKey });
+}
+
+const TRACK_LABELS: Record<string, string> = {
+  jlpt: 'Japanese (JLPT)',
+  toeic: 'English (TOEIC Business)',
+  hsk: 'Mandarin Chinese (HSK)',
+  topik: 'Korean (TOPIK)',
+};
+
+app.get('/', (_req, res) => {
+  res.json({
+    service: 'cat-learn-backend',
+    status: 'ok',
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    geminiModel: (process.env.GEMINI_MODEL || '').trim() || 'gemini-2.5-flash',
+    endpoints: [
+      'GET /api/health',
+      'GET /api/curriculum',
+      'PUT /api/curriculum/grammar/:id',
+      'POST /api/curriculum/sync',
+      'GET /api/bootstrap',
+      'POST /api/import',
+      'POST /api/ai/chat',
+      'POST /api/ai/generate',
+      'POST /api/tts/elevenlabs',
+    ],
+  });
+});
+
+app.get('/api/health', async (_req, res) => {
+  const health = await getMongoHealth();
+  res.json({
+    ...health,
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    elevenLabsConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
+  });
+});
+
+app.get('/api/bootstrap', async (req, res) => {
+  try {
+    const profileId = req.header('X-Profile-Id');
+    const payload = await getOrCreateProfileBootstrap(profileId);
+    res.json(payload);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to load profile bootstrap.';
+    const status = err instanceof MongoDisconnectedError ? 503 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/import', async (req, res) => {
+  try {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ error: 'Invalid ProgressBackupPayload JSON body.' });
+      return;
+    }
+    const profileId = req.header('X-Profile-Id');
+    const saved = await upsertProfileBackup(profileId, req.body as Record<string, unknown>);
+    res.json({ imported: true, bootstrap: saved });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to import profile backup.';
+    const status = err instanceof MongoDisconnectedError ? 503 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.get('/api/curriculum', async (_req, res) => {
+  try {
+    const bundle = await getCurriculumBundle();
+    res.json(bundle);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to load curriculum.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.put('/api/curriculum/grammar/:id', async (req, res) => {
+  try {
+    const grammarId = (req.params.id || '').trim();
+    if (!grammarId) {
+      res.status(400).json({ error: 'Grammar id is required.' });
+      return;
+    }
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ error: 'Invalid grammar update payload.' });
+      return;
+    }
+    const result = await upsertGrammarPointInCurriculum(
+      grammarId,
+      req.body as Record<string, unknown>
+    );
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to update grammar point.';
+    const status = err instanceof MongoDisconnectedError
+      ? 503
+      : msg.toLowerCase().includes('required')
+        ? 400
+        : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/curriculum/sync', async (req, res) => {
+  try {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ error: 'Invalid curriculum sync payload.' });
+      return;
+    }
+    const curriculum = await syncCurriculumBundle(req.body as Record<string, unknown>);
+    res.json({ ok: true, curriculum });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to sync curriculum.';
+    const status = err instanceof MongoDisconnectedError ? 503 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/ai/chat', async (req, res) => {
+  try {
+    const body = req.body as {
+      track?: string;
+      message?: string;
+      history?: Array<{ sender: 'user' | 'ai'; text: string }>;
+      translationLang?: string;
+      apiKey?: string;
+      model?: string;
+    };
+    const message = (body.message || '').trim();
+    if (!message) {
+      res.status(400).json({ error: 'Please enter a question for the AI tutor.' });
+      return;
+    }
+
+    const track = body.track && TRACK_LABELS[body.track] ? body.track : 'jlpt';
+    const trackName = TRACK_LABELS[track];
+    const transLang = body.translationLang || 'English';
+
+    const ai = getGeminiClient(body.apiKey);
+    const defaultModel = (process.env.GEMINI_MODEL || '').trim() || 'gemini-2.5-flash';
+    const modelName = (body.model || '').trim() || defaultModel;
+    const recentHistory = (body.history || [])
+      .slice(-6)
+      .map((m) => `${m.sender === 'user' ? 'Learner' : 'Tutor'}: ${m.text}`)
+      .join('\n');
+
+    const prompt = recentHistory
+      ? `Recent conversation:\n${recentHistory}\n\nLearner's new question: ${message}`
+      : message;
+
+    const response = await ai.models.generateContent({
+      model: modelName,
+      contents: prompt,
+      config: {
+        systemInstruction: `You are Cat-learn AI, a warm, concise, expert ${trackName} grammar and vocabulary tutor. Explain nuances clearly, provide 2-3 natural example sentences with ${transLang} translations and readings where helpful, and keep formatting clean and easy to scan on mobile and desktop.`,
+      },
+    });
+
+    res.json({
+      reply:
+        response.text ||
+        'I could not generate an explanation. Please try rephrasing your question.',
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unexpected server error';
+    const status = msg.includes('not configured') ? 503 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/ai/generate', async (req, res) => {
+  try {
+    const body = req.body as {
+      track?: string;
+      type?: 'flashcards' | 'quiz' | 'news';
+      level?: string;
+      topic?: string;
+      translationLang?: string;
+      apiKey?: string;
+      model?: string;
+    };
+
+    const track = body.track && TRACK_LABELS[body.track] ? body.track : 'jlpt';
+    const trackName = TRACK_LABELS[track];
+    const type = body.type || 'flashcards';
+    const level = (body.level || 'JLPT N5').trim();
+    const topic = (body.topic || 'Daily Life & Work').trim();
+    const transLang = body.translationLang || 'English';
+
+    const ai = getGeminiClient(body.apiKey);
+    const defaultModel = (process.env.GEMINI_MODEL || '').trim() || 'gemini-2.5-flash';
+    const modelName = (body.model || '').trim() || defaultModel;
+
+    if (type === 'flashcards') {
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: `Generate 3 high-yield ${trackName} study flashcards at level "${level}" about topic "${topic}". Provide meanings and translations in ${transLang}.`,
+        config: {
+          systemInstruction: `You create concise, accurate ${trackName} grammar/vocabulary flashcards. Return valid JSON matching the schema.`,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              cards: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    pattern: { type: Type.STRING, description: 'Target grammar pattern or word' },
+                    pos: { type: Type.STRING, description: 'Part of speech or formation rule' },
+                    meaning: { type: Type.STRING, description: `Concise meaning in ${transLang}` },
+                    nuance: { type: Type.STRING, description: `Usage nuance in ${transLang}` },
+                    example: {
+                      type: Type.STRING,
+                      description: 'Natural example sentence in the target language',
+                    },
+                    exampleTranslation: {
+                      type: Type.STRING,
+                      description: `Translation of the example in ${transLang}`,
+                    },
+                  },
+                  required: [
+                    'pattern',
+                    'pos',
+                    'meaning',
+                    'nuance',
+                    'example',
+                    'exampleTranslation',
+                  ],
+                },
+              },
+            },
+            required: ['cards'],
+          },
+        },
+      });
+      const parsed = JSON.parse((response.text ?? '{"cards":[]}').trim());
+      res.json({ type, level, topic, data: parsed });
+      return;
+    }
+
+    if (type === 'quiz') {
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: `Generate 3 multiple-choice ${trackName} mini-test questions at level "${level}" on topic "${topic}". Include a fill-in-the-blank prompt, ${transLang} hint, and 4 options with 1 correct answer index (0-3).`,
+        config: {
+          systemInstruction: `You create accurate ${trackName} exam-style multiple choice questions. Return valid JSON matching the schema.`,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    cat: { type: Type.STRING, description: 'Short category label' },
+                    prompt: {
+                      type: Type.STRING,
+                      description: 'Sentence with blank （　　） or _______',
+                    },
+                    en: { type: Type.STRING, description: `Translation or hint in ${transLang}` },
+                    options: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                      description: 'Exactly 4 answer choices',
+                    },
+                    answer: {
+                      type: Type.INTEGER,
+                      description: '0-based index of the correct option',
+                    },
+                  },
+                  required: ['cat', 'prompt', 'en', 'options', 'answer'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      });
+      const parsed = JSON.parse((response.text ?? '{"questions":[]}').trim());
+      res.json({ type, level, topic, data: parsed });
+      return;
+    }
+
+    // Daily News article
+    const response = await ai.models.generateContent({
+      model: modelName,
+      contents: `Write a short graded news article in ${trackName} at level "${level}" about "${topic}". Include 2 short paragraphs, a ${transLang} translation, and 2 key highlighted words/grammar points with readings and meanings.`,
+      config: {
+        systemInstruction: `You are a graded news editor for ${trackName} learners. Return valid JSON matching the schema.`,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING, description: 'Article headline in target language' },
+            paragraphs: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: '2 short, natural graded paragraphs',
+            },
+            translation: { type: Type.STRING, description: `Full ${transLang} translation` },
+            highlights: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  word: { type: Type.STRING },
+                  reading: { type: Type.STRING },
+                  meaning: { type: Type.STRING },
+                },
+                required: ['word', 'reading', 'meaning'],
+              },
+            },
+          },
+          required: ['title', 'paragraphs', 'translation', 'highlights'],
+        },
+      },
+    });
+    const parsed = JSON.parse((response.text ?? '{}').trim());
+    res.json({ type, level, topic, data: parsed });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unexpected server error';
+    const status = msg.includes('not configured') ? 503 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/tts/elevenlabs', async (req, res) => {
+  try {
+    const body = req.body as {
+      text?: string;
+      apiKey?: string;
+      voiceId?: string;
+      model?: string;
+    };
+    const text = (body.text || '').trim();
+    const apiKey = (body.apiKey || '').trim() || (process.env.ELEVENLABS_API_KEY || '').trim();
+    const voiceId = (body.voiceId || '').trim() || 'EXAVITQu4vr4xnSDxMaL';
+    const model = (body.model || '').trim() || 'eleven_multilingual_v2';
+
+    if (!text) {
+      res.status(400).json({ error: 'Text is required.' });
+      return;
+    }
+    if (!apiKey) {
+      res.status(400).json({ error: 'ElevenLabs API key is required.' });
+      return;
+    }
+
+    const upstream = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'audio/mpeg',
+        },
+        body: JSON.stringify({
+          text,
+          model_id: model,
+          voice_settings: {
+            stability: 0.5,
+            similarity_boost: 0.75,
+          },
+        }),
+      }
+    );
+
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => 'ElevenLabs TTS error');
+      res.status(upstream.status).json({ error: errText });
+      return;
+    }
+
+    const audioBuf = Buffer.from(await upstream.arrayBuffer());
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.send(audioBuf);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unexpected TTS proxy error';
+    res.status(500).json({ error: msg });
+  }
+});
+
+async function startServer() {
+  const mongoOk = await connectMongo(true);
+  if (mongoOk) {
+    console.log('[mongo] Connected and curriculum seeded.');
+  } else {
+    console.warn('[mongo] Starting in offline/disconnected mode; will retry on requests.');
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `[cat-learn-backend] listening on http://0.0.0.0:${PORT} (gemini=${Boolean(process.env.GEMINI_API_KEY?.trim())})`
+    );
+  });
+
+  const shutdown = async () => {
+    server.close(async () => {
+      await closeMongo();
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+startServer();
