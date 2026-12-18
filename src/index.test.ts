@@ -670,6 +670,198 @@ test('CORS, auth, and AI rate limit run before express.json parsing', async () =
       });
       assert.equal(rateLimited.status, 429);
       assert.equal(rateLimited.headers.get('access-control-allow-origin'), 'https://app.example.com');
+      assert.match(rateLimited.headers.get('access-control-allow-headers') || '', /X-Base-Updated-At/);
+
+      // Unauthenticated POST / and GET /api/health with malformed JSON skip express.json
+      const postRoot = await fetch(`${baseUrl}/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{not-json',
+      });
+      assert.equal(postRoot.status, 404);
+
+      const getHealthStatus = await new Promise<number>((resolve, reject) => {
+        const payload = '{not-json';
+        const req = http.request(
+          `${baseUrl}/api/health`,
+          {
+            method: 'GET',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          }
+        );
+        req.on('error', reject);
+        req.end(payload);
+      });
+      assert.equal(getHealthStatus, 200);
     }
   );
+});
+
+test('matching baseUpdatedAt persists deletes/downgrades, still blocks empty fresh push, and studyHistory deduplicates and caps at 100', () => {
+  const existing = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: false,
+      xpEarned: 100,
+      currentLevelByTrack: { jlpt: 'JLPT N4', toeic: 'TOEIC 450', hsk: 'HSK 1', topik: 'TOPIK I (1-2)' },
+      savedGrammarIds: ['jlpt-n5-wa'],
+      customFlashcards: [
+        { id: 'fc-1', track: 'jlpt', lang: 'ja-JP', stage: 'N5', pattern: 'A', pos: 'n', meaning: 'a', nuance: '', jp: '', en: '', isCustom: true },
+      ],
+      dailyCheckins: [{ dateIso: '2026-12-17', completedMinutes: 10, reviewsCount: 5 }],
+      customQuizSets: [{ id: 'ios-1', track: 'jlpt', title: 'iOS Set', questions: [], createdAt: '2026-12-16T00:00:00.000Z' }],
+      studyHistory: Array.from({ length: 80 }, (_, i) => ({
+        id: `old-${i}`,
+        track: 'jlpt' as const,
+        title: `Old ${i}`,
+        subtitle: '',
+        dateLabel: 'Dec 16',
+        xp: 10,
+        kind: 'srs' as const,
+      })),
+    },
+    null,
+    '2026-12-17T00:00:00.000Z'
+  );
+
+  // Matching baseUpdatedAt keeps intentional unsave, flashcard delete, level downgrade, and check-in uncheck (while preserving omitted iOS-only fields)
+  const deleted = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: false,
+      xpEarned: 100,
+      currentLevelByTrack: { jlpt: 'JLPT N5', toeic: 'TOEIC 450', hsk: 'HSK 1', topik: 'TOPIK I (1-2)' },
+      savedGrammarIds: [],
+      customFlashcards: [],
+      dailyCheckins: [],
+    },
+    existing,
+    { baseUpdatedAt: '2026-12-17T00:00:00.000Z' },
+    '2026-12-17T00:01:00.000Z'
+  );
+  assert.equal(deleted.currentLevelByTrack.jlpt, 'JLPT N5');
+  assert.deepEqual(deleted.savedGrammarIds, []);
+  assert.deepEqual(deleted.customFlashcards, []);
+  assert.deepEqual(deleted.dailyCheckins, []);
+  assert.equal(deleted.customQuizSets.length, 1);
+
+  // Even with matching baseUpdatedAt, an empty fresh-start push is still blocked
+  const emptyFresh = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: true, xpEarned: 0, savedGrammarIds: [], customFlashcards: [], studyHistory: [] },
+    existing,
+    { baseUpdatedAt: '2026-12-17T00:00:00.000Z' },
+    '2026-12-17T00:02:00.000Z'
+  );
+  assert.equal(emptyFresh.xpEarned, 100);
+  assert.deepEqual(emptyFresh.savedGrammarIds, ['jlpt-n5-wa']);
+
+  // Stale baseUpdatedAt triggers merge, deduplicates studyHistory by id (incoming wins), and caps at 100
+  const incomingHistory = [
+    { id: 'old-0', track: 'jlpt' as const, title: 'Updated 0', subtitle: '', dateLabel: 'Dec 17', xp: 20, kind: 'srs' as const },
+    ...Array.from({ length: 49 }, (_, i) => ({
+      id: `new-${i}`,
+      track: 'jlpt' as const,
+      title: `New ${i}`,
+      subtitle: '',
+      dateLabel: 'Dec 17',
+      xp: 10,
+      kind: 'srs' as const,
+    })),
+  ];
+  const merged = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: false, xpEarned: 120, studyHistory: incomingHistory },
+    existing,
+    { baseUpdatedAt: '2026-12-16T00:00:00.000Z' },
+    '2026-12-17T00:03:00.000Z'
+  );
+  assert.equal(merged.studyHistory.length, 100);
+  assert.equal(merged.studyHistory[0].id, 'old-0');
+  assert.equal(merged.studyHistory[0].title, 'Updated 0');
+  assert.equal(merged.studyHistory.filter((h) => h.id === 'old-0').length, 1);
+  assert.equal(merged.studyHistory[50].id, 'old-1');
+
+  // Fresh device adding a bookmark/flashcard merges into established profile without resetting learnerName
+  const established = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: false,
+      learnerName: 'Sakura',
+      xpEarned: 300,
+      reviewsCompletedToday: 12,
+      lastStreakDate: '2026-12-18',
+      streakDays: 4,
+      savedGrammarIds: ['g-old'],
+      readNewsIds: ['news-1'],
+      practicedChars: ['あ'],
+      practicedCharDetails: [{ track: 'jlpt', charKey: 'あ', strokeCount: 3, practicedAt: '2026-12-18T00:00:00.000Z' }],
+      customNews: [{ id: 'cn-1', track: 'jlpt', title: 'T1', body: 'B1', level: 'N5', date: 'Dec 18', summary: '', image: '', readTime: '1m' }],
+      customQuizzes: { jlpt: [{ cat: 'N5', prompt: 'Q1', en: 'e1', options: ['a', 'b', 'c', 'd'], answer: 0 }] },
+      customQuizSets: [{ id: 'qs-1', track: 'jlpt', title: 'QS1', questions: [], createdAt: '2026-12-18T00:00:00.000Z' }],
+      quizAttempts: [{ id: 'qa-1', track: 'jlpt', quizKey: 'daily', title: 'D1', score: 3, total: 3, pct: 100, durationSec: 30, completedAt: '2026-12-18T00:00:00.000Z' }],
+      listeningProgress: [{ track: 'jlpt', episodeId: 'ep-1', comprehensionPassed: true, selectedAnswer: 1, bestShadowScore: 80, attemptsCount: 2, updatedAt: '2026-12-18T00:00:00.000Z' }],
+    },
+    null,
+    '2026-12-18T00:00:00.000Z'
+  );
+  const freshBookmark = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      learnerName: 'Kenji',
+      xpEarned: 0,
+      savedGrammarIds: ['g-new'],
+      customFlashcards: [{ id: 'fc-new', track: 'jlpt', lang: 'ja-JP', stage: 'N5', pattern: 'B', pos: 'n', meaning: 'b', nuance: '', jp: '', en: '', isCustom: true }],
+      customNews: [],
+      customQuizzes: {},
+      customQuizSets: [],
+      quizAttempts: [],
+      listeningProgress: [],
+      readNewsIds: [],
+      practicedChars: [],
+      practicedCharDetails: [],
+      reviewsCompletedToday: 0,
+    },
+    established,
+    undefined,
+    '2026-12-18T01:00:00.000Z'
+  );
+  assert.equal(freshBookmark.learnerName, 'Sakura');
+  assert.equal(freshBookmark.xpEarned, 300);
+  assert.equal(freshBookmark.reviewsCompletedToday, 12);
+  assert.equal(freshBookmark.profile.reviewsCompletedToday, 12);
+  assert.deepEqual(freshBookmark.savedGrammarIds, ['g-old', 'g-new']);
+  assert.deepEqual(freshBookmark.customFlashcards.map((c) => c.id), ['fc-new']);
+  assert.deepEqual(freshBookmark.readNewsIds, ['news-1']);
+  assert.deepEqual(freshBookmark.practicedChars, ['あ']);
+  assert.equal(freshBookmark.practicedCharDetails.length, 1);
+  assert.equal(freshBookmark.customNews.length, 1);
+  assert.equal(freshBookmark.customQuizzes.jlpt?.length, 1);
+  assert.equal(freshBookmark.customQuizSets.length, 1);
+  assert.equal(freshBookmark.quizAttempts.length, 1);
+  assert.equal(freshBookmark.listeningProgress.length, 1);
+
+  // Deleting the only bookmark on a 0-XP fresh-start profile succeeds when baseUpdatedAt matches
+  const bookmarkOnly = normalizeBackupPayload(
+    'default',
+    { isFreshStart: true, xpEarned: 0, savedGrammarIds: ['g-only'] },
+    null,
+    '2026-12-18T00:00:00.000Z'
+  );
+  const removedOnly = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: true, xpEarned: 0, savedGrammarIds: [] },
+    bookmarkOnly,
+    { baseUpdatedAt: '2026-12-18T00:00:00.000Z' },
+    '2026-12-18T00:05:00.000Z'
+  );
+  assert.deepEqual(removedOnly.savedGrammarIds, []);
 });

@@ -1091,21 +1091,25 @@ export function mergeProfileBackups(
   let lastStreakDate: string | null;
   let streakDays: number;
   let xpToday: number;
+  let reviewsCompletedToday: number;
   let streakFreezes: number;
   if (existingDate > incomingDate) {
     lastStreakDate = existing.lastStreakDate;
     streakDays = existing.streakDays;
     xpToday = existing.xpToday;
+    reviewsCompletedToday = existing.reviewsCompletedToday;
     streakFreezes = existing.streakFreezes;
   } else if (incomingDate > existingDate) {
     lastStreakDate = incoming.lastStreakDate;
     streakDays = incoming.streakDays;
     xpToday = incoming.xpToday;
+    reviewsCompletedToday = incoming.reviewsCompletedToday;
     streakFreezes = incoming.streakFreezes;
   } else {
     lastStreakDate = incoming.lastStreakDate ?? existing.lastStreakDate;
     streakDays = Math.max(existing.streakDays, incoming.streakDays);
     xpToday = Math.max(existing.xpToday, incoming.xpToday);
+    reviewsCompletedToday = Math.max(existing.reviewsCompletedToday, incoming.reviewsCompletedToday);
     streakFreezes = Math.min(existing.streakFreezes, incoming.streakFreezes);
   }
 
@@ -1124,11 +1128,107 @@ export function mergeProfileBackups(
         : existingLevel;
   }
 
-  const savedGrammarIds = Array.from(
-    new Set([...(existing.savedGrammarIds || []), ...(incoming.savedGrammarIds || [])])
-  );
+  const unionStrings = (a: string[] | undefined, b: string[] | undefined): string[] =>
+    Array.from(new Set([...(a || []), ...(b || [])]));
+
+  const savedGrammarIds = unionStrings(existing.savedGrammarIds, incoming.savedGrammarIds);
+  const readNewsIds = unionStrings(existing.readNewsIds, incoming.readNewsIds);
+  const practicedChars = unionStrings(existing.practicedChars, incoming.practicedChars);
   const customFlashcards = mergeById(existing.customFlashcards, incoming.customFlashcards);
-  const studyHistory = mergeById(existing.studyHistory, incoming.studyHistory);
+  const customNews = mergeById(existing.customNews, incoming.customNews);
+  const customQuizSets = mergeById(existing.customQuizSets, incoming.customQuizSets);
+  const quizAttempts = mergeById(existing.quizAttempts, incoming.quizAttempts);
+  const studyHistory = mergeById(existing.studyHistory, incoming.studyHistory).slice(0, 100);
+
+  const customQuizzes: Partial<Record<TrackKey, QuizQuestion[]>> = {};
+  for (const track of VALID_TRACKS) {
+    const incList = Array.isArray(incoming.customQuizzes?.[track])
+      ? incoming.customQuizzes[track]!
+      : [];
+    const exList = Array.isArray(existing.customQuizzes?.[track])
+      ? existing.customQuizzes[track]!
+      : [];
+    const seen = new Set<string>();
+    const combined: QuizQuestion[] = [];
+    for (const q of [...incList, ...exList]) {
+      if (!isPlainObject(q) || typeof q.prompt !== 'string' || !q.prompt.trim()) continue;
+      if (seen.has(q.prompt)) continue;
+      seen.add(q.prompt);
+      combined.push(q as QuizQuestion);
+    }
+    if (combined.length > 0) {
+      customQuizzes[track] = combined;
+    }
+  }
+
+  const listeningByKey = new Map<string, ListeningProgressRecord>();
+  for (const item of [...(existing.listeningProgress || []), ...(incoming.listeningProgress || [])]) {
+    if (
+      !isPlainObject(item) ||
+      typeof item.track !== 'string' ||
+      typeof item.episodeId !== 'string' ||
+      !item.episodeId.trim()
+    ) {
+      continue;
+    }
+    const key = `${item.track}:${item.episodeId}`;
+    const prev = listeningByKey.get(key);
+    if (!prev) {
+      listeningByKey.set(key, item as ListeningProgressRecord);
+      continue;
+    }
+    const prevIso = typeof prev.updatedAt === 'string' ? prev.updatedAt : '';
+    const incIso = typeof item.updatedAt === 'string' ? item.updatedAt : '';
+    const newerIso = pickNewerIso(prevIso, incIso);
+    const incIsNewer = newerIso === incIso;
+    listeningByKey.set(key, {
+      ...(incIsNewer ? (item as ListeningProgressRecord) : prev),
+      comprehensionPassed: Boolean(prev.comprehensionPassed || item.comprehensionPassed),
+      bestShadowScore: Math.max(
+        asNonNegativeInt(prev.bestShadowScore, 0),
+        asNonNegativeInt(item.bestShadowScore, 0)
+      ),
+      attemptsCount: Math.max(
+        asNonNegativeInt(prev.attemptsCount, 0),
+        asNonNegativeInt(item.attemptsCount, 0)
+      ),
+      updatedAt: newerIso,
+    });
+  }
+  const listeningProgress = Array.from(listeningByKey.values());
+
+  const charDetailsByKey = new Map<string, PracticedCharDetailRecord>();
+  for (const item of [
+    ...(existing.practicedCharDetails || []),
+    ...(incoming.practicedCharDetails || []),
+  ]) {
+    if (
+      !isPlainObject(item) ||
+      typeof item.track !== 'string' ||
+      typeof item.charKey !== 'string' ||
+      !item.charKey.trim()
+    ) {
+      continue;
+    }
+    const key = `${item.track}:${item.charKey}`;
+    const prev = charDetailsByKey.get(key);
+    if (!prev) {
+      charDetailsByKey.set(key, item as PracticedCharDetailRecord);
+      continue;
+    }
+    charDetailsByKey.set(key, {
+      ...(item as PracticedCharDetailRecord),
+      strokeCount: Math.max(
+        asNonNegativeInt(prev.strokeCount, 0),
+        asNonNegativeInt(item.strokeCount, 0)
+      ),
+      practicedAt: pickNewerIso(
+        typeof prev.practicedAt === 'string' ? prev.practicedAt : '',
+        typeof item.practicedAt === 'string' ? item.practicedAt : ''
+      ),
+    });
+  }
+  const practicedCharDetails = Array.from(charDetailsByKey.values());
 
   const checkinsByDate = new Map<string, DailyCheckinRecord>();
   for (const item of [...(existing.dailyCheckins || []), ...(incoming.dailyCheckins || [])]) {
@@ -1149,28 +1249,47 @@ export function mergeProfileBackups(
   const xpEarned = Math.max(existing.xpEarned, incoming.xpEarned);
   const longestStreak = Math.max(existing.longestStreak, incoming.longestStreak, streakDays);
 
+  // When a fresh-start device merges minor offline items (e.g. a bookmark) into an established profile,
+  // keep the established profile's settings/notifications/chat instead of overwriting with defaults.
+  const prefs = incoming.isFreshStart && !existing.isFreshStart ? existing : incoming;
+  const createdAt = existing.profile?.createdAt || incoming.profile?.createdAt || incoming.updatedAt;
+
   return {
-    ...incoming,
+    ...prefs,
+    exportedAt: incoming.exportedAt,
+    updatedAt: incoming.updatedAt,
     isFreshStart,
     currentLevelByTrack,
     savedGrammarIds,
+    readNewsIds,
+    practicedChars,
     customFlashcards,
+    customNews,
+    customQuizzes,
+    customQuizSets,
+    quizAttempts,
+    listeningProgress,
+    practicedCharDetails,
     studyHistory,
     dailyCheckins,
     completedStages,
     grammarProgress,
     xpEarned,
+    reviewsCompletedToday,
     streakDays,
     xpToday,
     lastStreakDate,
     longestStreak,
     streakFreezes,
     profile: {
-      ...incoming.profile,
+      ...prefs.profile,
+      createdAt,
+      updatedAt: incoming.updatedAt,
       isFreshStart,
       currentLevelByTrack,
       completedStages,
       xpEarned,
+      reviewsCompletedToday,
       streakDays,
       xpToday,
       lastStreakDate,
@@ -1195,7 +1314,14 @@ function mergeById<T extends { id?: unknown }>(
   return merged;
 }
 
-function hasProfileProgress(p: ProgressBackupPayload): boolean {
+function hasNonEmptyCustomQuizzes(
+  raw: Partial<Record<TrackKey, QuizQuestion[]>> | undefined
+): boolean {
+  if (!isPlainObject(raw)) return false;
+  return Object.values(raw).some((list) => Array.isArray(list) && list.length > 0);
+}
+
+function hasCoreProgress(p: ProgressBackupPayload): boolean {
   return (
     !p.isFreshStart ||
     p.xpEarned > 0 ||
@@ -1213,11 +1339,30 @@ function hasProfileProgress(p: ProgressBackupPayload): boolean {
   );
 }
 
+function hasProfileData(p: ProgressBackupPayload): boolean {
+  return (
+    hasCoreProgress(p) ||
+    (p.savedGrammarIds?.length ?? 0) > 0 ||
+    (p.customFlashcards?.length ?? 0) > 0 ||
+    (p.customNews?.length ?? 0) > 0 ||
+    hasNonEmptyCustomQuizzes(p.customQuizzes) ||
+    (p.customQuizSets?.length ?? 0) > 0 ||
+    (p.readNewsIds?.length ?? 0) > 0 ||
+    (p.practicedChars?.length ?? 0) > 0 ||
+    (p.practicedCharDetails?.length ?? 0) > 0
+  );
+}
+
+export interface UpsertProfileOptions {
+  replace?: boolean;
+  baseUpdatedAt?: string;
+}
+
 export function resolveUpsertProfileBackup(
   profileId: string,
   body: Record<string, unknown>,
   existing: ProgressBackupPayload | null,
-  options?: { replace?: boolean },
+  options?: UpsertProfileOptions,
   nowIso?: string
 ): ProgressBackupPayload {
   const replace = options?.replace === true;
@@ -1237,9 +1382,17 @@ export function resolveUpsertProfileBackup(
   if (!existing) {
     return saved;
   }
-  if (hasProfileProgress(existing)) {
+  if (hasProfileData(existing)) {
     const incomingOnly = normalizeBackupPayload(profileId, body, null, saved.updatedAt);
-    if (!hasProfileProgress(incomingOnly)) {
+    const matchesBase = Boolean(
+      options?.baseUpdatedAt && existing.updatedAt && options.baseUpdatedAt === existing.updatedAt
+    );
+    if (!hasProfileData(incomingOnly)) {
+      // Allow a synced client to delete its last bookmark/custom item when the profile has no core progress;
+      // otherwise block an empty fresh-start push from wiping existing progress without replace: true.
+      if (matchesBase && !hasCoreProgress(existing)) {
+        return saved;
+      }
       return {
         ...existing,
         updatedAt: saved.updatedAt,
@@ -1247,6 +1400,11 @@ export function resolveUpsertProfileBackup(
           ? { profile: { ...existing.profile, updatedAt: saved.updatedAt } }
           : {}),
       };
+    }
+    // Client is pushing directly on top of the latest server snapshot (no concurrent edit):
+    // let intentional unsaves, flashcard deletes, level downgrades, and check-in unchecks stick.
+    if (matchesBase) {
+      return saved;
     }
     return mergeProfileBackups(existing, saved);
   }
@@ -1264,7 +1422,7 @@ const MAX_UPSERT_ATTEMPTS = 4; // initial attempt + up to 3 retries
 export async function upsertProfileBackup(
   rawProfileId: string | null | undefined,
   body: Record<string, unknown>,
-  options?: { replace?: boolean }
+  options?: UpsertProfileOptions
 ): Promise<ProgressBackupPayload> {
   const connected = await connectMongo();
   const col = profilesCollection();

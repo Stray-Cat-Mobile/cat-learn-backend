@@ -115,7 +115,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Profile-Id, X-Sync-Replace, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Profile-Id, X-Sync-Replace, X-Base-Updated-At, Authorization');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -180,8 +180,6 @@ export function createApp(options: CreateAppOptions = {}) {
     next();
   });
 
-  app.use(express.json({ limit: '5mb' }));
-
   app.get('/', (_req, res) => {
     res.json({
       service: 'cat-learn-backend',
@@ -212,6 +210,8 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
+  app.use('/api', express.json({ limit: '5mb' }));
+
   app.get('/api/bootstrap', async (req, res) => {
     try {
       const profileId = req.header('X-Profile-Id');
@@ -232,7 +232,11 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const profileId = req.header('X-Profile-Id');
       const replace = req.header('X-Sync-Replace')?.trim().toLowerCase() === 'true';
-      const saved = await upsertProfileBackup(profileId, req.body as Record<string, unknown>, { replace });
+      const baseUpdatedAt = req.header('X-Base-Updated-At')?.trim() || undefined;
+      const saved = await upsertProfileBackup(profileId, req.body as Record<string, unknown>, {
+        replace,
+        baseUpdatedAt,
+      });
       res.json({ imported: true, bootstrap: saved });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to import profile backup.';
