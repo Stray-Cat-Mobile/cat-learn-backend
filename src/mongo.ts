@@ -16,6 +16,7 @@ import {
 } from './tracksData.js';
 import {
   DEFAULT_LEVEL_BY_TRACK,
+  getLevelIndex,
   normalizeTrackLevel,
 } from './levelRoadmap.js';
 import type {
@@ -311,8 +312,13 @@ function asNullableDateIso(value: unknown, fallback: string | null): string | nu
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if (!trimmed) return null;
-    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
-    if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) return trimmed.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}(?:$|T)/.test(trimmed)) {
+      const candidate = trimmed.slice(0, 10);
+      const ms = Date.parse(`${candidate}T00:00:00Z`);
+      if (Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === candidate) {
+        return candidate;
+      }
+    }
   }
   return fallback;
 }
@@ -1103,12 +1109,54 @@ export function mergeProfileBackups(
     streakFreezes = Math.min(existing.streakFreezes, incoming.streakFreezes);
   }
 
+  const currentLevelByTrack: Record<TrackKey, string> = {
+    jlpt: DEFAULT_LEVEL_BY_TRACK.jlpt,
+    toeic: DEFAULT_LEVEL_BY_TRACK.toeic,
+    hsk: DEFAULT_LEVEL_BY_TRACK.hsk,
+    topik: DEFAULT_LEVEL_BY_TRACK.topik,
+  };
+  for (const track of VALID_TRACKS) {
+    const existingLevel = normalizeTrackLevel(track, existing.currentLevelByTrack?.[track]);
+    const incomingLevel = normalizeTrackLevel(track, incoming.currentLevelByTrack?.[track]);
+    currentLevelByTrack[track] =
+      getLevelIndex(track, incomingLevel) >= getLevelIndex(track, existingLevel)
+        ? incomingLevel
+        : existingLevel;
+  }
+
+  const savedGrammarIds = Array.from(
+    new Set([...(existing.savedGrammarIds || []), ...(incoming.savedGrammarIds || [])])
+  );
+  const customFlashcards = mergeById(existing.customFlashcards, incoming.customFlashcards);
+  const studyHistory = mergeById(existing.studyHistory, incoming.studyHistory);
+
+  const checkinsByDate = new Map<string, DailyCheckinRecord>();
+  for (const item of [...(existing.dailyCheckins || []), ...(incoming.dailyCheckins || [])]) {
+    if (!isPlainObject(item) || typeof item.dateIso !== 'string' || !item.dateIso.trim()) continue;
+    const prev = checkinsByDate.get(item.dateIso);
+    const minutes = asNonNegativeInt(item.completedMinutes, 0);
+    const reviews = asNonNegativeInt(item.reviewsCount, 0);
+    checkinsByDate.set(item.dateIso, {
+      dateIso: item.dateIso,
+      completedMinutes: prev ? Math.max(prev.completedMinutes, minutes) : minutes,
+      reviewsCount: prev ? Math.max(prev.reviewsCount, reviews) : reviews,
+    });
+  }
+  const dailyCheckins = Array.from(checkinsByDate.values()).sort((a, b) =>
+    b.dateIso.localeCompare(a.dateIso)
+  );
+
   const xpEarned = Math.max(existing.xpEarned, incoming.xpEarned);
   const longestStreak = Math.max(existing.longestStreak, incoming.longestStreak, streakDays);
 
   return {
     ...incoming,
     isFreshStart,
+    currentLevelByTrack,
+    savedGrammarIds,
+    customFlashcards,
+    studyHistory,
+    dailyCheckins,
     completedStages,
     grammarProgress,
     xpEarned,
@@ -1120,6 +1168,7 @@ export function mergeProfileBackups(
     profile: {
       ...incoming.profile,
       isFreshStart,
+      currentLevelByTrack,
       completedStages,
       xpEarned,
       streakDays,
@@ -1131,6 +1180,39 @@ export function mergeProfileBackups(
   };
 }
 
+function mergeById<T extends { id?: unknown }>(
+  existingList: T[] | undefined,
+  incomingList: T[] | undefined
+): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const item of [...(incomingList || []), ...(existingList || [])]) {
+    if (!isPlainObject(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item as T);
+  }
+  return merged;
+}
+
+function hasProfileProgress(p: ProgressBackupPayload): boolean {
+  return (
+    !p.isFreshStart ||
+    p.xpEarned > 0 ||
+    p.streakDays > 0 ||
+    p.longestStreak > 0 ||
+    p.xpToday > 0 ||
+    p.lastStreakDate !== null ||
+    p.reviewsCompletedToday > 0 ||
+    Object.keys(p.completedStages || {}).length > 0 ||
+    Object.keys(p.grammarProgress || {}).length > 0 ||
+    (p.studyHistory?.length ?? 0) > 0 ||
+    (p.quizAttempts?.length ?? 0) > 0 ||
+    (p.listeningProgress?.length ?? 0) > 0 ||
+    (p.dailyCheckins?.length ?? 0) > 0
+  );
+}
+
 export function resolveUpsertProfileBackup(
   profileId: string,
   body: Record<string, unknown>,
@@ -1140,15 +1222,35 @@ export function resolveUpsertProfileBackup(
 ): ProgressBackupPayload {
   const replace = options?.replace === true;
   const saved = normalizeBackupPayload(profileId, body, replace ? null : existing, nowIso);
-  if (replace || !existing) {
+  if (replace) {
+    if (existing?.profile?.createdAt) {
+      return {
+        ...saved,
+        profile: {
+          ...saved.profile,
+          createdAt: existing.profile.createdAt,
+        },
+      };
+    }
     return saved;
   }
-  const existingHasData =
-    !existing.isFreshStart ||
-    existing.xpEarned > 0 ||
-    Object.keys(existing.completedStages || {}).length > 0 ||
-    Object.keys(existing.grammarProgress || {}).length > 0;
-  return existingHasData ? mergeProfileBackups(existing, saved) : saved;
+  if (!existing) {
+    return saved;
+  }
+  if (hasProfileProgress(existing)) {
+    const incomingOnly = normalizeBackupPayload(profileId, body, null, saved.updatedAt);
+    if (!hasProfileProgress(incomingOnly)) {
+      return {
+        ...existing,
+        updatedAt: saved.updatedAt,
+        ...(existing.profile
+          ? { profile: { ...existing.profile, updatedAt: saved.updatedAt } }
+          : {}),
+      };
+    }
+    return mergeProfileBackups(existing, saved);
+  }
+  return saved;
 }
 
 function isDuplicateKeyError(err: unknown): boolean {
@@ -1176,7 +1278,12 @@ export async function upsertProfileBackup(
     const existing = existingDoc ? stripProfileDoc(existingDoc) : null;
     let nowMs = Date.now();
     if (existingDoc) {
-      const prevMs = Date.parse(existingDoc.updatedAt);
+      const updatedMs = Date.parse(existingDoc.updatedAt);
+      const createdMs = Date.parse(existingDoc.profile?.createdAt || '');
+      const prevMs = Math.max(
+        Number.isFinite(updatedMs) ? updatedMs : -Infinity,
+        Number.isFinite(createdMs) ? createdMs : -Infinity
+      );
       if (Number.isFinite(prevMs) && nowMs <= prevMs) {
         nowMs = prevMs + 1;
       }

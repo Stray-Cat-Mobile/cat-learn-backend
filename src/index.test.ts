@@ -293,10 +293,39 @@ test('mergeProfileBackups keeps best stats/newer grammarProgress and explicit re
     'default',
     {
       ...existing,
+      learnerName: 'Sakura',
+      currentLevelByTrack: { jlpt: 'JLPT N4', toeic: 'TOEIC 450', hsk: 'HSK 1', topik: 'TOPIK I (1-2)' },
       streakDays: 5,
       xpToday: 80,
       lastStreakDate: '2026-12-16',
       streakFreezes: 1,
+      savedGrammarIds: ['jlpt-n5-wa'],
+      customFlashcards: [
+        {
+          id: 'fc-1',
+          track: 'jlpt',
+          lang: 'ja-JP',
+          stage: 'N5',
+          pattern: 'は',
+          pos: 'particle',
+          meaning: 'topic marker',
+          nuance: '',
+          jp: '私は学生です。',
+          en: 'I am a student.',
+          isCustom: true,
+        },
+      ],
+      studyHistory: [
+        {
+          id: 'hist-1',
+          track: 'jlpt',
+          title: 'Stage 1',
+          subtitle: 'Cleared',
+          dateLabel: 'Dec 16',
+          xp: 50,
+          kind: 'srs',
+        },
+      ],
       customQuizSets: [
         {
           id: 'qset-1',
@@ -319,11 +348,13 @@ test('mergeProfileBackups keeps best stats/newer grammarProgress and explicit re
     '2026-12-16T10:00:00.000Z'
   );
 
-  // Fresh-device push without { replace: true } preserves existing progress, streak, and iOS-only lists
+  // Fresh-device push without { replace: true } preserves existing progress, lists, settings, and iOS-only fields
   const freshPush = resolveUpsertProfileBackup(
     'default',
     {
       isFreshStart: true,
+      learnerName: 'Kenji',
+      currentLevelByTrack: { jlpt: 'JLPT N5', toeic: 'TOEIC 450', hsk: 'HSK 1', topik: 'TOPIK I (1-2)' },
       xpEarned: 0,
       streakDays: 0,
       xpToday: 0,
@@ -332,24 +363,37 @@ test('mergeProfileBackups keeps best stats/newer grammarProgress and explicit re
       streakFreezes: 2,
       completedStages: {},
       grammarProgress: {},
+      savedGrammarIds: [],
+      customFlashcards: [],
       studyHistory: [],
+      customQuizSets: [],
+      practicedCharDetails: [],
+      chatMessages: [{ id: 'welcome', sender: 'ai', text: 'Hello!' }],
     },
-    existingWithExtras
+    existingWithExtras,
+    undefined,
+    '2026-12-17T01:00:00.000Z'
   );
   assert.equal(freshPush.isFreshStart, false);
   assert.equal(freshPush.profile.isFreshStart, false);
+  assert.equal(freshPush.learnerName, 'Sakura');
+  assert.equal(freshPush.currentLevelByTrack.jlpt, 'JLPT N4');
   assert.equal(freshPush.xpEarned, 450);
   assert.equal(freshPush.streakDays, 5);
   assert.equal(freshPush.xpToday, 80);
   assert.equal(freshPush.lastStreakDate, '2026-12-16');
   assert.equal(freshPush.streakFreezes, 1);
   assert.equal(freshPush.profile.streakDays, 5);
+  assert.equal(freshPush.updatedAt, '2026-12-17T01:00:00.000Z');
   assert.ok(freshPush.completedStages.s1);
   assert.ok(freshPush.grammarProgress.g1);
+  assert.deepEqual(freshPush.savedGrammarIds, ['jlpt-n5-wa']);
+  assert.equal(freshPush.customFlashcards.length, 1);
+  assert.equal(freshPush.studyHistory.length, 1);
   assert.equal(freshPush.customQuizSets.length, 1);
   assert.equal(freshPush.practicedCharDetails.length, 1);
 
-  // Explicit { replace: true } clears omitted fields instead of inheriting them from existing
+  // Explicit { replace: true } clears omitted fields while preserving profile.createdAt
   const reset = resolveUpsertProfileBackup(
     'default',
     {
@@ -361,17 +405,22 @@ test('mergeProfileBackups keeps best stats/newer grammarProgress and explicit re
       studyHistory: [],
     },
     existingWithExtras,
-    { replace: true }
+    { replace: true },
+    '2026-12-17T02:00:00.000Z'
   );
   assert.equal(reset.isFreshStart, true);
   assert.equal(reset.xpEarned, 0);
   assert.equal(reset.streakDays, 0);
   assert.equal(reset.longestStreak, 0);
   assert.equal(reset.lastStreakDate, null);
+  assert.equal(reset.profile.createdAt, existingWithExtras.profile.createdAt);
+  assert.notEqual(reset.profile.createdAt, reset.profile.updatedAt);
   assert.deepEqual(reset.completedStages, {});
   assert.deepEqual(reset.grammarProgress, {});
   assert.deepEqual(reset.customQuizSets, []);
   assert.deepEqual(reset.practicedCharDetails, []);
+  assert.deepEqual(reset.savedGrammarIds, []);
+  assert.deepEqual(reset.customFlashcards, []);
 });
 
 test('mergeProfileBackups handles streak dates, null grammar entries, and reserved keys safely', () => {
@@ -518,6 +567,109 @@ test('TRUST_PROXY=true ignores spoofed CF-Connecting-IP and leftmost X-Forwarded
         body: JSON.stringify({ message: '' }),
       });
       assert.equal(repeat.status, 429);
+    }
+  );
+});
+
+test('zero-XP fresh-start streak merges, impossible calendar dates are rejected, and lists/levels merge', () => {
+  const zeroXpStreak = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 0,
+      streakDays: 3,
+      lastStreakDate: '2026-12-16',
+      currentLevelByTrack: { jlpt: 'JLPT N4', toeic: 'TOEIC 450', hsk: 'HSK 1', topik: 'TOPIK I (1-2)' },
+      savedGrammarIds: ['g-a'],
+      dailyCheckins: [{ dateIso: '2026-12-16', completedMinutes: 10, reviewsCount: 4 }],
+    },
+    null,
+    '2026-12-16T00:00:00.000Z'
+  );
+
+  // Fresh-device push preserves zero-XP streak
+  const fresh = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: true, xpEarned: 0, streakDays: 0, lastStreakDate: null, dailyCheckins: [] },
+    zeroXpStreak
+  );
+  assert.equal(fresh.streakDays, 3);
+  assert.equal(fresh.lastStreakDate, '2026-12-16');
+
+  // Older active device merges instead of overwriting streak or higher level
+  const merged = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: false,
+      xpEarned: 20,
+      streakDays: 1,
+      lastStreakDate: '2026-12-10',
+      currentLevelByTrack: { jlpt: 'JLPT N5', toeic: 'TOEIC 600', hsk: 'HSK 1', topik: 'TOPIK I (1-2)' },
+      savedGrammarIds: ['g-b'],
+      dailyCheckins: [
+        { dateIso: '2026-12-16', completedMinutes: 3, reviewsCount: 8 },
+        { dateIso: '2026-12-10', completedMinutes: 5, reviewsCount: 1 },
+      ],
+    },
+    zeroXpStreak
+  );
+  assert.equal(merged.streakDays, 3);
+  assert.equal(merged.lastStreakDate, '2026-12-16');
+  assert.equal(merged.xpEarned, 20);
+  assert.equal(merged.currentLevelByTrack.jlpt, 'JLPT N4');
+  assert.equal(merged.currentLevelByTrack.toeic, 'TOEIC 600');
+  assert.deepEqual(merged.savedGrammarIds, ['g-a', 'g-b']);
+  assert.deepEqual(merged.dailyCheckins, [
+    { dateIso: '2026-12-16', completedMinutes: 10, reviewsCount: 8 },
+    { dateIso: '2026-12-10', completedMinutes: 5, reviewsCount: 1 },
+  ]);
+
+  // Impossible calendar dates fall back instead of poisoning lastStreakDate
+  assert.equal(
+    normalizeBackupPayload('default', { lastStreakDate: '2026-13-01' }, zeroXpStreak).lastStreakDate,
+    '2026-12-16'
+  );
+  assert.equal(normalizeBackupPayload('default', { lastStreakDate: '2026-02-29' }, null).lastStreakDate, null);
+  assert.equal(normalizeBackupPayload('default', { lastStreakDate: '9999-99-99' }, null).lastStreakDate, null);
+  assert.equal(normalizeBackupPayload('default', { lastStreakDate: '2024-02-29' }, null).lastStreakDate, '2024-02-29');
+});
+
+test('CORS, auth, and AI rate limit run before express.json parsing', async () => {
+  await withServer(
+    { API_AUTH_TOKEN: 'secret', CORS_ORIGIN: 'https://app.example.com', AI_RATE_LIMIT_PER_MIN: '1' },
+    { isProduction: false },
+    async (baseUrl) => {
+      const unauth = await fetch(`${baseUrl}/api/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://app.example.com' },
+        body: '{not-json',
+      });
+      assert.equal(unauth.status, 401);
+      assert.equal(unauth.headers.get('access-control-allow-origin'), 'https://app.example.com');
+
+      const badJson = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer secret',
+          Origin: 'https://app.example.com',
+        },
+        body: '{not-json',
+      });
+      assert.equal(badJson.status, 400);
+      assert.equal(badJson.headers.get('access-control-allow-origin'), 'https://app.example.com');
+
+      const rateLimited = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer secret',
+          Origin: 'https://app.example.com',
+        },
+        body: '{not-json',
+      });
+      assert.equal(rateLimited.status, 429);
+      assert.equal(rateLimited.headers.get('access-control-allow-origin'), 'https://app.example.com');
     }
   );
 });

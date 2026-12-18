@@ -108,8 +108,6 @@ export function createApp(options: CreateAppOptions = {}) {
   }
   const aiRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
-  app.use(express.json({ limit: '5mb' }));
-
   app.use((req, res, next) => {
     const allowedOrigin = resolveAllowedOrigin(req.header('Origin'));
     if (allowedOrigin !== null) {
@@ -181,6 +179,8 @@ export function createApp(options: CreateAppOptions = {}) {
     bucket.count += 1;
     next();
   });
+
+  app.use(express.json({ limit: '5mb' }));
 
   app.get('/', (_req, res) => {
     res.json({
