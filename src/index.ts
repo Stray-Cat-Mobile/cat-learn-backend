@@ -1,11 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
-import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   MongoDisconnectedError,
+  ProfileConflictError,
   closeMongo,
   connectMongo,
   getCurriculumBundle,
@@ -74,13 +75,37 @@ const TRACK_LABELS: Record<string, string> = {
 };
 
 export interface CreateAppOptions {
-  serveStaticDir?: string;
   isProduction?: boolean;
+}
+
+function parseTrustProxyConfig(raw: string | undefined): {
+  hops: number | false;
+  trustCloudflare: boolean;
+} {
+  const cleaned = (raw || '').trim().toLowerCase();
+  if (!cleaned || cleaned === 'false' || cleaned === '0') {
+    return { hops: false, trustCloudflare: false };
+  }
+  if (cleaned === 'cloudflare') {
+    return { hops: 1, trustCloudflare: true };
+  }
+  if (cleaned === 'true') {
+    return { hops: 1, trustCloudflare: false };
+  }
+  const parsed = Number(cleaned);
+  if (Number.isInteger(parsed) && parsed > 0) {
+    return { hops: parsed, trustCloudflare: false };
+  }
+  return { hops: false, trustCloudflare: false };
 }
 
 export function createApp(options: CreateAppOptions = {}) {
   const isProduction = options.isProduction ?? process.env.NODE_ENV === 'production';
+  const proxyConfig = parseTrustProxyConfig(process.env.TRUST_PROXY);
   const app = express();
+  if (proxyConfig.hops !== false) {
+    app.set('trust proxy', proxyConfig.hops);
+  }
   const aiRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
   app.use(express.json({ limit: '5mb' }));
@@ -101,7 +126,7 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.use('/api', (req, res, next) => {
-    if (req.method === 'OPTIONS' || (req.method === 'GET' && (req.path === '/health' || req.path === '/health/'))) {
+    if (req.method === 'GET' && (req.path === '/health' || req.path === '/health/')) {
       next();
       return;
     }
@@ -125,19 +150,9 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.use('/api/ai', (req, res, next) => {
-    if (req.method === 'OPTIONS') {
-      next();
-      return;
-    }
     const limit = Math.max(1, Math.floor(Number(process.env.AI_RATE_LIMIT_PER_MIN) || 30));
-    let key: string;
-    if (process.env.TRUST_PROXY === 'true') {
-      const cfIp = (req.header('cf-connecting-ip') || '').trim();
-      const xff = (req.header('x-forwarded-for') || '').split(',')[0]?.trim() || '';
-      key = cfIp || xff || req.ip || req.socket.remoteAddress || 'unknown';
-    } else {
-      key = req.ip || req.socket.remoteAddress || 'unknown';
-    }
+    const cfIp = proxyConfig.trustCloudflare ? (req.header('cf-connecting-ip') || '').trim() : '';
+    const key = cfIp || req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
     if (aiRateBuckets.size > 500) {
       for (const [k, entry] of aiRateBuckets) {
@@ -221,7 +236,12 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ imported: true, bootstrap: saved });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to import profile backup.';
-      const status = err instanceof MongoDisconnectedError ? 503 : 500;
+      const status =
+        err instanceof MongoDisconnectedError
+          ? 503
+          : err instanceof ProfileConflictError
+            ? 409
+            : 500;
       res.status(status).json({ error: msg });
     }
   });
@@ -587,6 +607,10 @@ async function startServer() {
   process.on('SIGTERM', shutdown);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+if (
+  process.argv[1] &&
+  fs.existsSync(process.argv[1]) &&
+  fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename)
+) {
   startServer();
 }

@@ -28,7 +28,7 @@ TRUST_PROXY=false
 > **Bảo mật & Rate Limit:**
 > - `API_AUTH_TOKEN`: bảo vệ toàn bộ endpoint `/api/*` bằng header `Authorization: Bearer <token>` (trừ `OPTIONS` và `GET /api/health`). Ở môi trường production (`NODE_ENV=production`), server sẽ trả `503` nếu chưa cấu hình `API_AUTH_TOKEN` (trừ khi đặt rõ `ALLOW_UNAUTHENTICATED_API=true`).
 > - `AI_RATE_LIMIT_PER_MIN`: giới hạn số request `/api/ai/*` mỗi IP trong cửa sổ cố định 60 giây (mặc định `30`).
-> - `TRUST_PROXY`: đặt `true` khi chạy sau reverse proxy (Render, Cloudflare, Nginx) để đọc IP từ `CF-Connecting-IP` / `X-Forwarded-For`.
+> - `TRUST_PROXY`: mặc định `false` (dùng IP socket trực tiếp). Đặt `true` (hoặc số hop nguyên dương, ví dụ `2`) khi chạy sau Nginx/Caddy/Render để Express đọc IP từ phần tử bên phải `X-Forwarded-For` và bỏ qua `CF-Connecting-IP` giả mạo. Chỉ đặt `cloudflare` khi đứng sau Cloudflare Tunnel/Proxy để đọc `CF-Connecting-IP`.
 > - **MongoDB Atlas:** Vào **MongoDB Atlas → Network Access → Add IP Address** và thêm IP của server deploy (hoặc `0.0.0.0/0` nếu deploy trên nền tảng dùng IP động như Render/Railway).
 
 ---

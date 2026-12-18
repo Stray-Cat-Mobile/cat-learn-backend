@@ -289,6 +289,67 @@ test('mergeProfileBackups keeps best stats/newer grammarProgress and explicit re
   assert.equal(merged.grammarProgress.g1.srsStageNum, 5);
   assert.equal(merged.grammarProgress.g2.reviewsCount, 7);
 
+  const existingWithExtras = normalizeBackupPayload(
+    'default',
+    {
+      ...existing,
+      streakDays: 5,
+      xpToday: 80,
+      lastStreakDate: '2026-12-16',
+      streakFreezes: 1,
+      customQuizSets: [
+        {
+          id: 'qset-1',
+          track: 'jlpt',
+          title: 'My Set',
+          questions: [],
+          createdAt: '2026-12-15T00:00:00.000Z',
+        },
+      ],
+      practicedCharDetails: [
+        {
+          track: 'jlpt',
+          charKey: 'あ',
+          strokeCount: 3,
+          practicedAt: '2026-12-15T00:00:00.000Z',
+        },
+      ],
+    },
+    existing,
+    '2026-12-16T10:00:00.000Z'
+  );
+
+  // Fresh-device push without { replace: true } preserves existing progress, streak, and iOS-only lists
+  const freshPush = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 0,
+      streakDays: 0,
+      xpToday: 0,
+      lastStreakDate: null,
+      longestStreak: 0,
+      streakFreezes: 2,
+      completedStages: {},
+      grammarProgress: {},
+      studyHistory: [],
+    },
+    existingWithExtras
+  );
+  assert.equal(freshPush.isFreshStart, false);
+  assert.equal(freshPush.profile.isFreshStart, false);
+  assert.equal(freshPush.xpEarned, 450);
+  assert.equal(freshPush.streakDays, 5);
+  assert.equal(freshPush.xpToday, 80);
+  assert.equal(freshPush.lastStreakDate, '2026-12-16');
+  assert.equal(freshPush.streakFreezes, 1);
+  assert.equal(freshPush.profile.streakDays, 5);
+  assert.ok(freshPush.completedStages.s1);
+  assert.ok(freshPush.grammarProgress.g1);
+  assert.equal(freshPush.customQuizSets.length, 1);
+  assert.equal(freshPush.practicedCharDetails.length, 1);
+
+  // Explicit { replace: true } clears omitted fields instead of inheriting them from existing
   const reset = resolveUpsertProfileBackup(
     'default',
     {
@@ -299,9 +360,164 @@ test('mergeProfileBackups keeps best stats/newer grammarProgress and explicit re
       grammarProgress: {},
       studyHistory: [],
     },
-    existing
+    existingWithExtras,
+    { replace: true }
   );
+  assert.equal(reset.isFreshStart, true);
   assert.equal(reset.xpEarned, 0);
+  assert.equal(reset.streakDays, 0);
+  assert.equal(reset.longestStreak, 0);
+  assert.equal(reset.lastStreakDate, null);
   assert.deepEqual(reset.completedStages, {});
   assert.deepEqual(reset.grammarProgress, {});
+  assert.deepEqual(reset.customQuizSets, []);
+  assert.deepEqual(reset.practicedCharDetails, []);
+});
+
+test('mergeProfileBackups handles streak dates, null grammar entries, and reserved keys safely', () => {
+  const base = createDefaultBackupPayload('default', '2026-12-10T00:00:00.000Z');
+  const existing = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: false,
+      streakDays: 5,
+      xpToday: 80,
+      lastStreakDate: '2026-12-16',
+      longestStreak: 5,
+      streakFreezes: 2,
+      grammarProgress: {
+        g1: {
+          srsStageNum: 3,
+          srsStage: 'SRS Stage 3',
+          score: 75,
+          status: 'pending',
+          reviewsCount: 3,
+          correctCount: 2,
+          lastReviewedAt: '2026-12-16T10:00:00.000Z',
+          nextDueLabel: '1d',
+        },
+      },
+    },
+    base,
+    '2026-12-16T10:00:00.000Z'
+  );
+
+  // Same-day sync takes max streak/xpToday and min streakFreezes; ignores null grammar entry and reserved key
+  const sameDay = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      streakDays: 6,
+      xpToday: 40,
+      lastStreakDate: '2026-12-16',
+      longestStreak: 2,
+      streakFreezes: 1,
+      completedStages: {
+        constructor: {
+          stageId: 'constructor',
+          track: 'jlpt',
+          level: 'JLPT N5',
+          stars: 2,
+          bestAccuracy: 80,
+          attempts: 1,
+          xpEarned: 30,
+          completedAt: '2026-12-16T12:00:00.000Z',
+        },
+      },
+      grammarProgress: {
+        g1: null,
+        prototype: { srsStageNum: 1 },
+      },
+    },
+    existing
+  );
+  assert.equal(sameDay.isFreshStart, false);
+  assert.equal(sameDay.streakDays, 6);
+  assert.equal(sameDay.xpToday, 80);
+  assert.equal(sameDay.longestStreak, 6);
+  assert.equal(sameDay.streakFreezes, 1);
+  assert.equal(sameDay.profile.longestStreak, 6);
+  assert.equal(Object.hasOwn(sameDay.completedStages, 'constructor'), false);
+  assert.equal(Object.hasOwn(sameDay.grammarProgress, 'prototype'), false);
+  assert.equal(sameDay.grammarProgress.g1.srsStageNum, 3);
+});
+
+test('production allows unauthenticated API when ALLOW_UNAUTHENTICATED_API=true', async () => {
+  await withServer({ ALLOW_UNAUTHENTICATED_API: 'true' }, { isProduction: true }, async (baseUrl) => {
+    const health = await fetch(`${baseUrl}/api/health`);
+    assert.equal(health.status, 200);
+    assert.equal(((await health.json()) as { authRequired: boolean }).authRequired, false);
+
+    const res = await fetch(`${baseUrl}/api/curriculum`);
+    assert.equal(res.status, 200);
+  });
+});
+
+test('TRUST_PROXY=true ignores spoofed CF-Connecting-IP and leftmost X-Forwarded-For; cloudflare trusts CF-Connecting-IP', async () => {
+  await withServer(
+    { TRUST_PROXY: 'true', AI_RATE_LIMIT_PER_MIN: '1' },
+    { isProduction: false },
+    async (baseUrl) => {
+      const first = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '1.1.1.1',
+          'X-Forwarded-For': '9.9.9.1, 203.0.113.10',
+        },
+        body: JSON.stringify({ message: '' }),
+      });
+      assert.equal(first.status, 400);
+
+      // Rotating spoofed CF-Connecting-IP and leftmost XFF hits the same rightmost hop bucket
+      const spoofed = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '2.2.2.2',
+          'X-Forwarded-For': '8.8.8.8, 203.0.113.10',
+        },
+        body: JSON.stringify({ message: '' }),
+      });
+      assert.equal(spoofed.status, 429);
+
+      // Different rightmost proxy-appended IP gets its own bucket
+      const otherClient = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.11',
+        },
+        body: JSON.stringify({ message: '' }),
+      });
+      assert.equal(otherClient.status, 400);
+    }
+  );
+
+  await withServer(
+    { TRUST_PROXY: 'cloudflare', AI_RATE_LIMIT_PER_MIN: '1' },
+    { isProduction: false },
+    async (baseUrl) => {
+      const first = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.1' },
+        body: JSON.stringify({ message: '' }),
+      });
+      assert.equal(first.status, 400);
+
+      const second = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.2' },
+        body: JSON.stringify({ message: '' }),
+      });
+      assert.equal(second.status, 400);
+
+      const repeat = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.1' },
+        body: JSON.stringify({ message: '' }),
+      });
+      assert.equal(repeat.status, 429);
+    }
+  );
 });
