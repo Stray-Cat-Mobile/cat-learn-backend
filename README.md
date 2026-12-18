@@ -20,9 +20,16 @@ MONGODB_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/?retryWrit
 MONGODB_DB=cat_learn
 ELEVENLABS_API_KEY=
 CORS_ORIGIN=*
+API_AUTH_TOKEN=your_strong_random_token
+AI_RATE_LIMIT_PER_MIN=30
+TRUST_PROXY=false
 ```
 
-> **Lưu ý MongoDB Atlas:** Vào **MongoDB Atlas → Network Access → Add IP Address** và thêm IP của server deploy (hoặc `0.0.0.0/0` nếu deploy trên nền tảng dùng IP động như Render/Railway).
+> **Bảo mật & Rate Limit:**
+> - `API_AUTH_TOKEN`: bảo vệ toàn bộ endpoint `/api/*` bằng header `Authorization: Bearer <token>` (trừ `OPTIONS` và `GET /api/health`). Ở môi trường production (`NODE_ENV=production`), server sẽ trả `503` nếu chưa cấu hình `API_AUTH_TOKEN` (trừ khi đặt rõ `ALLOW_UNAUTHENTICATED_API=true`).
+> - `AI_RATE_LIMIT_PER_MIN`: giới hạn số request `/api/ai/*` mỗi IP trong cửa sổ cố định 60 giây (mặc định `30`).
+> - `TRUST_PROXY`: đặt `true` khi chạy sau reverse proxy (Render, Cloudflare, Nginx) để đọc IP từ `CF-Connecting-IP` / `X-Forwarded-For`.
+> - **MongoDB Atlas:** Vào **MongoDB Atlas → Network Access → Add IP Address** và thêm IP của server deploy (hoặc `0.0.0.0/0` nếu deploy trên nền tảng dùng IP động như Render/Railway).
 
 ---
 
@@ -77,6 +84,9 @@ pm2 startup
    - `MONGODB_URI`
    - `MONGODB_DB=cat_learn`
    - `CORS_ORIGIN=*`
+   - `API_AUTH_TOKEN` (khuyến nghị đặt chuỗi ngẫu nhiên mạnh — `render.yaml` đã khai báo sẵn với `sync: false`)
+   - `AI_RATE_LIMIT_PER_MIN=30`
+   - `TRUST_PROXY=true` (Render chạy sau reverse proxy)
 
 ### Cấu hình HTTPS (bắt buộc cho app iOS & Web PWA)
 
@@ -125,7 +135,8 @@ Kết quả chuẩn khi mọi thứ sẵn sàng:
   "profileCount": 1,
   "curriculumCount": 1,
   "geminiConfigured": true,
-  "elevenLabsConfigured": false
+  "elevenLabsConfigured": false,
+  "authRequired": true
 }
 ```
 
@@ -133,6 +144,7 @@ Kết quả chuẩn khi mọi thứ sẵn sàng:
 ```bash
 curl -X POST https://api.yourdomain.com/api/ai/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <API_AUTH_TOKEN>" \
   -d '{"track":"jlpt","message":"Giải thích ngắn gọn mẫu câu ～わけにはいかない","translationLang":"Vietnamese"}'
 ```
 
@@ -146,10 +158,11 @@ Sau khi có URL (ví dụ `https://api.yourdomain.com` — **không** có dấu 
 1. Mở app → tab **Settings**.
 2. Ở mục **Cloud Sync (MongoDB)** (hoặc **AI Tutor → Settings**), nhập **Server URL**:
    `https://api.yourdomain.com`
-3. Bấm **Check Health** / **Sync Now** → thấy trạng thái `MongoDB` và `Server Gemini Ready` là xong (không cần nhập `GEMINI_API_KEY` trên điện thoại nữa).
+3. Nếu server có bật `API_AUTH_TOKEN`, nhập cùng token đó vào ô **API Auth Token** (app sẽ tự gửi header `Authorization: Bearer <token>`).
+4. Bấm **Check Health** / **Sync Now** → thấy trạng thái `MongoDB` và `Server Gemini Ready` là xong (không cần nhập `GEMINI_API_KEY` trên điện thoại nữa).
 
 ### Trên App Web / PWA (Cat-learn)
-- **Cách 1 (Trong giao diện app):** Mở tab **Settings → Cloud Sync (MongoDB)** → nhập **Backend Server URL** là `https://api.yourdomain.com` → bấm **Save URL & Sync**.
+- **Cách 1 (Trong giao diện app):** Mở tab **Settings → Cloud Sync (MongoDB)** → nhập **Backend Server URL** là `https://api.yourdomain.com` và (nếu có bật xác thực) nhập **API Auth Token** trùng với `API_AUTH_TOKEN` trên server → bấm **Save URL & Sync**.
 - **Cách 2 (Cố định sẵn lúc build Web):** Đặt biến môi trường `VITE_API_BASE_URL=https://api.yourdomain.com` khi build `Cat-learn` (Vercel / Netlify / Cloudflare Pages).
 
 ---

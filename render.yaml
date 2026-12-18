@@ -21,3 +21,9 @@ services:
         sync: false
       - key: ELEVENLABS_API_KEY
         sync: false
+      - key: API_AUTH_TOKEN
+        sync: false
+      - key: AI_RATE_LIMIT_PER_MIN
+        value: "30"
+      - key: TRUST_PROXY
+        value: "true"

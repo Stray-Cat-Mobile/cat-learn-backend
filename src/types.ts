@@ -33,6 +33,7 @@ export type RouteId =
   | 'profile'
   | 'settings'
   | 'srs-session'
+  | 'stage-practice'
   | 'flashcards'
   | 'tests'
   | 'daily-news'
@@ -280,6 +281,99 @@ export interface ChatMessage {
   createdAt?: string;
 }
 
+export type StageExerciseKind =
+  | 'meaning-choice'
+  | 'fill-blank'
+  | 'sentence-build'
+  | 'listen-match'
+  | 'type-answer';
+
+export interface StageExercise {
+  id: string;
+  kind: StageExerciseKind;
+  grammarId: string;
+  prompt: string;
+  subtitle?: string;
+  sentenceBefore?: string;
+  sentenceAfter?: string;
+  targetSpeech?: string;
+  langCode: string;
+  options?: string[];
+  wordBank?: string[];
+  correctAnswer: string;
+  acceptedAnswers?: string[];
+  explanation: string;
+  hint?: string;
+}
+
+export interface LessonStage {
+  id: string;
+  track: TrackKey;
+  level: string;
+  order: number;
+  title: string;
+  subtitle: string;
+  grammarIds: string[];
+  isBoss: boolean;
+  baseXp: number;
+  icon: string;
+}
+
+export interface LevelStageGroup {
+  track: TrackKey;
+  level: string;
+  stages: LessonStage[];
+}
+
+export interface StageCompletionRecord {
+  stageId: string;
+  track: TrackKey;
+  level: string;
+  stars: number;
+  bestAccuracy: number;
+  attempts: number;
+  xpEarned: number;
+  completedAt: string;
+}
+
+export interface StreakSnapshot {
+  streakDays: number;
+  longestStreak: number;
+  xpToday: number;
+  dailyXpGoal: number;
+  lastStreakDate: string | null;
+  streakFreezes: number;
+  completedToday: boolean;
+  streakExtendedToday?: boolean;
+  freezeUsed?: boolean;
+}
+
+export interface StageRewardResult {
+  passed: boolean;
+  accuracyPct: number;
+  stars: 0 | 1 | 2 | 3;
+  baseXp: number;
+  comboBonus: number;
+  accuracyBonus: number;
+  firstClearBonus: number;
+  totalXp: number;
+}
+
+export interface StreakUpdateResult {
+  nextState: StreakSnapshot;
+  streakExtendedToday: boolean;
+  freezeUsed: boolean;
+  dailyGoalJustReached: boolean;
+}
+
+export interface XPLevelInfo {
+  level: number;
+  title: string;
+  xpIntoLevel: number;
+  xpForNextLevel: number;
+  progressPct: number;
+}
+
 export interface ProfileRecord {
   id: string;
   learnerName: string;
@@ -298,6 +392,12 @@ export interface ProfileRecord {
   reviewsCompletedToday: number;
   lastActiveDate: string;
   isFreshStart: boolean;
+  completedStages?: Record<string, StageCompletionRecord>;
+  xpToday?: number;
+  dailyXpGoal?: number;
+  lastStreakDate?: string | null;
+  longestStreak?: number;
+  streakFreezes?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -337,6 +437,12 @@ export interface ProgressBackupPayload {
   hapticsEnabled: boolean;
   translationLang: TranslationLang;
   furiganaOn: boolean;
+  completedStages?: Record<string, StageCompletionRecord>;
+  xpToday?: number;
+  dailyXpGoal?: number;
+  lastStreakDate?: string | null;
+  longestStreak?: number;
+  streakFreezes?: number;
   profile?: ProfileRecord;
 }
 

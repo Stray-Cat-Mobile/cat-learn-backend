@@ -28,6 +28,7 @@ import type {
   NotificationItem,
   QuizQuestion,
   SrsPromptItem,
+  StageCompletionRecord,
   TrackKey,
   VocabItem,
   VoicePreset,
@@ -103,6 +104,12 @@ export interface ProfileRecord {
   reviewsCompletedToday: number;
   lastActiveDate: string;
   isFreshStart: boolean;
+  completedStages: Record<string, StageCompletionRecord>;
+  xpToday: number;
+  dailyXpGoal: number;
+  lastStreakDate: string | null;
+  longestStreak: number;
+  streakFreezes: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -142,6 +149,12 @@ export interface ProgressBackupPayload {
   hapticsEnabled: boolean;
   translationLang: TranslationLang;
   furiganaOn: boolean;
+  completedStages: Record<string, StageCompletionRecord>;
+  xpToday: number;
+  dailyXpGoal: number;
+  lastStreakDate: string | null;
+  longestStreak: number;
+  streakFreezes: number;
   profile: ProfileRecord;
 }
 
@@ -280,6 +293,61 @@ function asCurrentLevelByTrack(
   };
 }
 
+function asNullableDateIso(value: unknown, fallback: string | null): string | null {
+  if (value === null) return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) return trimmed.slice(0, 10);
+  }
+  return fallback;
+}
+
+function asCompletedStages(
+  value: unknown,
+  fallback: Record<string, StageCompletionRecord> = {},
+  nowIso: string = new Date().toISOString()
+): Record<string, StageCompletionRecord> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ...fallback };
+  }
+  const result: Record<string, StageCompletionRecord> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    const cleanKey = key.trim();
+    if (!cleanKey || !raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const entry = raw as Record<string, unknown>;
+    const track = asTrackKey(entry.track, 'jlpt');
+    const stageId =
+      typeof entry.stageId === 'string' && entry.stageId.trim()
+        ? entry.stageId.trim()
+        : cleanKey;
+    const level = normalizeTrackLevel(
+      track,
+      typeof entry.level === 'string' ? entry.level : undefined
+    );
+    const stars = Math.min(3, Math.max(0, asNonNegativeInt(entry.stars, 0)));
+    const bestAccuracy = Math.min(100, Math.max(0, asNonNegativeInt(entry.bestAccuracy, 0)));
+    const attempts = Math.max(1, asNonNegativeInt(entry.attempts, 1));
+    const xpEarned = asNonNegativeInt(entry.xpEarned, 0);
+    const completedAt =
+      typeof entry.completedAt === 'string' && entry.completedAt.trim()
+        ? entry.completedAt.trim()
+        : nowIso;
+    result[stageId] = {
+      stageId,
+      track,
+      level,
+      stars,
+      bestAccuracy,
+      attempts,
+      xpEarned,
+      completedAt,
+    };
+  }
+  return result;
+}
+
 export function buildSeedCurriculum(nowIso: string = new Date().toISOString()): CurriculumBundle {
   return {
     id: 'default',
@@ -326,6 +394,12 @@ export function createDefaultBackupPayload(
     reviewsCompletedToday: 0,
     lastActiveDate: todayIso,
     isFreshStart: true,
+    completedStages: {},
+    xpToday: 0,
+    dailyXpGoal: 50,
+    lastStreakDate: null,
+    longestStreak: 0,
+    streakFreezes: 2,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
@@ -365,6 +439,12 @@ export function createDefaultBackupPayload(
     hapticsEnabled: profile.hapticsEnabled,
     translationLang: profile.translationLang,
     furiganaOn: profile.furiganaOn,
+    completedStages: {},
+    xpToday: profile.xpToday,
+    dailyXpGoal: profile.dailyXpGoal,
+    lastStreakDate: profile.lastStreakDate,
+    longestStreak: profile.longestStreak,
+    streakFreezes: profile.streakFreezes,
     profile,
   };
 }
@@ -409,6 +489,29 @@ export function normalizeBackupPayload(
   );
   const dailyGoalMinutes = Math.min(240, Math.max(5, rawGoal));
   const streakDays = asNonNegativeInt(input.streakDays ?? nested?.streakDays, base.streakDays);
+
+  const completedStages = asCompletedStages(
+    input.completedStages ?? nested?.completedStages,
+    base.completedStages,
+    nowIso
+  );
+  const xpToday = asNonNegativeInt(input.xpToday ?? nested?.xpToday, base.xpToday);
+  const rawDailyXpGoal = asNonNegativeInt(
+    input.dailyXpGoal ?? nested?.dailyXpGoal,
+    base.dailyXpGoal || 50
+  );
+  const dailyXpGoal = Math.min(500, Math.max(10, rawDailyXpGoal));
+  const rawLastStreakDate =
+    input.lastStreakDate !== undefined ? input.lastStreakDate : nested?.lastStreakDate;
+  const lastStreakDate = asNullableDateIso(rawLastStreakDate, base.lastStreakDate);
+  const longestStreak = Math.max(
+    streakDays,
+    asNonNegativeInt(input.longestStreak ?? nested?.longestStreak, base.longestStreak)
+  );
+  const streakFreezes = Math.min(
+    10,
+    asNonNegativeInt(input.streakFreezes ?? nested?.streakFreezes, base.streakFreezes)
+  );
 
   const isFreshStart =
     typeof input.isFreshStart === 'boolean'
@@ -488,6 +591,12 @@ export function normalizeBackupPayload(
     reviewsCompletedToday,
     lastActiveDate,
     isFreshStart,
+    completedStages,
+    xpToday,
+    dailyXpGoal,
+    lastStreakDate,
+    longestStreak,
+    streakFreezes,
     createdAt,
     updatedAt: nowIso,
   };
@@ -547,6 +656,12 @@ export function normalizeBackupPayload(
     hapticsEnabled,
     translationLang,
     furiganaOn,
+    completedStages,
+    xpToday,
+    dailyXpGoal,
+    lastStreakDate,
+    longestStreak,
+    streakFreezes,
     profile,
   };
 }
@@ -564,14 +679,48 @@ function stripProfileDoc(doc: ProfileDoc): ProgressBackupPayload {
   const currentLevelByTrack = asCurrentLevelByTrack(
     rest.currentLevelByTrack ?? rest.profile?.currentLevelByTrack
   );
+  const streakDays = asNonNegativeInt(rest.streakDays ?? rest.profile?.streakDays, 0);
+  const completedStages = asCompletedStages(
+    rest.completedStages ?? rest.profile?.completedStages,
+    {}
+  );
+  const xpToday = asNonNegativeInt(rest.xpToday ?? rest.profile?.xpToday, 0);
+  const dailyXpGoal = Math.min(
+    500,
+    Math.max(10, asNonNegativeInt(rest.dailyXpGoal ?? rest.profile?.dailyXpGoal, 50))
+  );
+  const lastStreakDate = asNullableDateIso(
+    rest.lastStreakDate !== undefined ? rest.lastStreakDate : rest.profile?.lastStreakDate,
+    null
+  );
+  const longestStreak = Math.max(
+    streakDays,
+    asNonNegativeInt(rest.longestStreak ?? rest.profile?.longestStreak, streakDays)
+  );
+  const streakFreezes = Math.min(
+    10,
+    asNonNegativeInt(rest.streakFreezes ?? rest.profile?.streakFreezes, 2)
+  );
   return {
     ...rest,
     currentLevelByTrack,
+    completedStages,
+    xpToday,
+    dailyXpGoal,
+    lastStreakDate,
+    longestStreak,
+    streakFreezes,
     ...(rest.profile
       ? {
           profile: {
             ...rest.profile,
             currentLevelByTrack,
+            completedStages,
+            xpToday,
+            dailyXpGoal,
+            lastStreakDate,
+            longestStreak,
+            streakFreezes,
           },
         }
       : {}),
@@ -673,8 +822,9 @@ function upgradeCurriculumPreservingCustom(
   };
 }
 
-export async function ensureCurriculumSeeded(): Promise<void> {
-  const col = curriculumCollection();
+export async function ensureCurriculumSeeded(targetDb?: Db): Promise<void> {
+  const resolvedDb = targetDb ?? db;
+  const col = resolvedDb ? resolvedDb.collection<CurriculumDoc>('curriculum') : null;
   if (!col) return;
   const seed = buildSeedCurriculum();
   const existing = await col.findOne({ _id: 'default' });
@@ -713,26 +863,26 @@ export async function connectMongo(force: boolean = false): Promise<boolean> {
 
   lastConnectAttemptMs = now;
   connectPromise = (async () => {
+    let nextClient: MongoClient | null = null;
     try {
-      const nextClient = new MongoClient(uri, {
+      nextClient = new MongoClient(uri, {
         serverSelectionTimeoutMS: 5000,
         connectTimeoutMS: 5000,
       });
       await nextClient.connect();
       const nextDb = nextClient.db(dbName);
       await nextDb.command({ ping: 1 });
+      await nextDb.collection<ProfileDoc>('profiles').createIndex({ profileId: 1 }, { unique: true });
+      await ensureCurriculumSeeded(nextDb);
 
       client = nextClient;
       db = nextDb;
       lastMongoError = null;
-
-      await nextDb.collection<ProfileDoc>('profiles').createIndex({ profileId: 1 }, { unique: true });
-      await ensureCurriculumSeeded();
       return true;
     } catch (err) {
       lastMongoError = err instanceof Error ? err.message : 'Failed to connect to MongoDB.';
       try {
-        await client?.close();
+        await nextClient?.close();
       } catch {
         // ignore close error
       }
@@ -827,9 +977,119 @@ export async function getOrCreateProfileBootstrap(
   return created ? stripProfileDoc(created) : initialPayload;
 }
 
+function pickNewerIso(a: string, b: string): string {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return bMs >= aMs ? b : a;
+  }
+  if (Number.isFinite(bMs)) return b;
+  if (Number.isFinite(aMs)) return a;
+  return b >= a ? b : a;
+}
+
+export function mergeProfileBackups(
+  existing: ProgressBackupPayload,
+  incoming: ProgressBackupPayload
+): ProgressBackupPayload {
+  const completedStages: Record<string, StageCompletionRecord> = {
+    ...(existing.completedStages || {}),
+  };
+  for (const [stageId, inc] of Object.entries(incoming.completedStages || {})) {
+    const prev = completedStages[stageId];
+    completedStages[stageId] = prev
+      ? {
+          ...prev,
+          ...inc,
+          stars: Math.max(prev.stars, inc.stars),
+          bestAccuracy: Math.max(prev.bestAccuracy, inc.bestAccuracy),
+          attempts: Math.max(prev.attempts, inc.attempts),
+          xpEarned: Math.max(prev.xpEarned, inc.xpEarned),
+          completedAt: pickNewerIso(prev.completedAt, inc.completedAt),
+        }
+      : inc;
+  }
+
+  const grammarProgress: Record<string, GrammarProgressEntry> = {
+    ...(existing.grammarProgress || {}),
+  };
+  for (const [grammarId, inc] of Object.entries(incoming.grammarProgress || {})) {
+    const prev = grammarProgress[grammarId];
+    if (!prev) {
+      grammarProgress[grammarId] = inc;
+      continue;
+    }
+    const prevMs = Date.parse(prev.lastReviewedAt || '');
+    const incMs = Date.parse(inc.lastReviewedAt || '');
+    const prevValid = Number.isFinite(prevMs);
+    const incValid = Number.isFinite(incMs);
+    let pickIncoming: boolean;
+    if (prevValid && incValid && prevMs !== incMs) {
+      pickIncoming = incMs > prevMs;
+    } else if (prevValid !== incValid) {
+      pickIncoming = incValid;
+    } else {
+      pickIncoming = (inc.reviewsCount ?? 0) >= (prev.reviewsCount ?? 0);
+    }
+    grammarProgress[grammarId] = pickIncoming ? inc : prev;
+  }
+
+  const xpEarned = Math.max(existing.xpEarned, incoming.xpEarned);
+  const longestStreak = Math.max(existing.longestStreak, incoming.longestStreak);
+
+  return {
+    ...incoming,
+    completedStages,
+    grammarProgress,
+    xpEarned,
+    longestStreak,
+    profile: {
+      ...incoming.profile,
+      completedStages,
+      xpEarned,
+      longestStreak,
+    },
+  };
+}
+
+function isEmptyRecord(value: unknown): boolean {
+  return (
+    value === undefined ||
+    (value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 0)
+  );
+}
+
+export function resolveUpsertProfileBackup(
+  profileId: string,
+  body: Record<string, unknown>,
+  existing: ProgressBackupPayload | null,
+  options?: { replace?: boolean },
+  nowIso?: string
+): ProgressBackupPayload {
+  const saved = normalizeBackupPayload(profileId, body, existing, nowIso);
+  const isExplicitReset =
+    body.isFreshStart === true &&
+    asNonNegativeInt(body.xpEarned, -1) === 0 &&
+    isEmptyRecord(body.completedStages) &&
+    isEmptyRecord(body.grammarProgress) &&
+    (body.studyHistory === undefined || (Array.isArray(body.studyHistory) && body.studyHistory.length === 0));
+  const existingHasData = Boolean(
+    existing &&
+      (!existing.isFreshStart ||
+        existing.xpEarned > 0 ||
+        Object.keys(existing.completedStages || {}).length > 0 ||
+        Object.keys(existing.grammarProgress || {}).length > 0)
+  );
+  if (existing && !options?.replace && !isExplicitReset && existingHasData) {
+    return mergeProfileBackups(existing, saved);
+  }
+  return saved;
+}
+
 export async function upsertProfileBackup(
   rawProfileId: string | null | undefined,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  options?: { replace?: boolean }
 ): Promise<ProgressBackupPayload> {
   const connected = await connectMongo();
   const col = profilesCollection();
@@ -840,7 +1100,7 @@ export async function upsertProfileBackup(
   const profileId = normalizeProfileId(rawProfileId);
   const existingDoc = await col.findOne({ _id: profileId });
   const existing = existingDoc ? stripProfileDoc(existingDoc) : null;
-  const saved = normalizeBackupPayload(profileId, body, existing);
+  const saved = resolveUpsertProfileBackup(profileId, body, existing, options);
 
   await col.updateOne(
     { _id: profileId },
