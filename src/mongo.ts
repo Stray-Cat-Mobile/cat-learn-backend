@@ -631,7 +631,10 @@ export function normalizeBackupPayload(
       : nowIso;
   const createdAt = base.profile?.createdAt || nowIso;
   const lastActiveDate =
-    asNullableDateIso(nested?.lastActiveDate, null) ?? lastStreakDate ?? nowIso.slice(0, 10);
+    asNullableDateIso(nested?.lastActiveDate, null) ??
+    lastStreakDate ??
+    asNullableDateIso(base.profile?.lastActiveDate, null) ??
+    nowIso.slice(0, 10);
 
   const profile: ProfileRecord = {
     id: profileId,
@@ -1463,7 +1466,10 @@ function hasProfileData(p: ProgressBackupPayload): boolean {
     (p.customQuizSets?.length ?? 0) > 0 ||
     (p.readNewsIds?.length ?? 0) > 0 ||
     (p.practicedChars?.length ?? 0) > 0 ||
-    (p.practicedCharDetails?.length ?? 0) > 0
+    (p.practicedCharDetails?.length ?? 0) > 0 ||
+    (p.chatMessages || []).some(
+      (m) => isPlainObject(m) && typeof m.id === 'string' && Boolean(m.id.trim()) && m.id !== 'welcome'
+    )
   );
 }
 
