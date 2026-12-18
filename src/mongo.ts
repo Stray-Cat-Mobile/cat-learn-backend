@@ -1106,25 +1106,36 @@ export function mergeProfileBackups(
   const isFreshStart = Boolean(existing.isFreshStart && incoming.isFreshStart);
   const existingDate = existing.lastStreakDate || '';
   const incomingDate = incoming.lastStreakDate || '';
+  const pickActiveDate = (active: unknown, floor: string): string => {
+    const valid = asNullableDateIso(active, null) || '';
+    return valid >= floor ? valid : floor;
+  };
   let lastStreakDate: string | null;
+  let lastActiveDate: string;
   let streakDays: number;
   let xpToday: number;
   let reviewsCompletedToday: number;
   let streakFreezes: number;
   if (existingDate > incomingDate) {
     lastStreakDate = existing.lastStreakDate;
+    lastActiveDate = pickActiveDate(existing.profile?.lastActiveDate, existingDate);
     streakDays = existing.streakDays;
     xpToday = existing.xpToday;
     reviewsCompletedToday = existing.reviewsCompletedToday;
     streakFreezes = existing.streakFreezes;
   } else if (incomingDate > existingDate) {
     lastStreakDate = incoming.lastStreakDate;
+    lastActiveDate = pickActiveDate(incoming.profile?.lastActiveDate, incomingDate);
     streakDays = incoming.streakDays;
     xpToday = incoming.xpToday;
     reviewsCompletedToday = incoming.reviewsCompletedToday;
     streakFreezes = incoming.streakFreezes;
   } else {
     lastStreakDate = incoming.lastStreakDate ?? existing.lastStreakDate;
+    const existingActive = pickActiveDate(existing.profile?.lastActiveDate, existingDate);
+    const incomingActive = pickActiveDate(incoming.profile?.lastActiveDate, existingDate);
+    const bestActive = existingActive >= incomingActive ? existingActive : incomingActive;
+    lastActiveDate = bestActive || incoming.updatedAt.slice(0, 10);
     streakDays = Math.max(existing.streakDays, incoming.streakDays);
     xpToday = Math.max(existing.xpToday, incoming.xpToday);
     reviewsCompletedToday = Math.max(existing.reviewsCompletedToday, incoming.reviewsCompletedToday);
@@ -1288,33 +1299,57 @@ export function mergeProfileBackups(
   const incomingWeek = getWeekMondayIso(incomingDate);
   const existingWeekly = asWeeklyCheckins(existing.weeklyCheckins);
   const incomingWeekly = asWeeklyCheckins(incoming.weeklyCheckins);
-  let weeklyCheckins: boolean[];
-  if (existingWeek && incomingWeek && existingWeek !== incomingWeek) {
-    weeklyCheckins = existingWeek > incomingWeek ? existingWeekly : incomingWeekly;
-  } else if (existingWeek && !incomingWeek) {
-    weeklyCheckins = existingWeekly;
-  } else if (!existingWeek && incomingWeek) {
-    weeklyCheckins = incomingWeekly;
-  } else {
-    weeklyCheckins = existingWeekly.map((v, i) => Boolean(v || incomingWeekly[i]));
+  const validDailyCheckins: Array<{ dateIso: string; week: string }> = [];
+  let latestDailyWeek = '';
+  for (const c of dailyCheckins) {
+    const valid = asNullableDateIso(c.dateIso, null);
+    if (!valid) continue;
+    const week = getWeekMondayIso(valid);
+    validDailyCheckins.push({ dateIso: valid, week });
+    if (week > latestDailyWeek) latestDailyWeek = week;
+  }
+  const maxStreakWeek = existingWeek >= incomingWeek ? existingWeek : incomingWeek;
+  const targetWeek = latestDailyWeek > maxStreakWeek ? latestDailyWeek : maxStreakWeek;
+  const weeklyCheckins =
+    targetWeek > maxStreakWeek
+      ? [false, false, false, false, false, false, false]
+      : existingWeek > incomingWeek
+        ? existingWeekly
+        : incomingWeek > existingWeek
+          ? incomingWeekly
+          : existingWeekly.map((v, i) => Boolean(v || incomingWeekly[i]));
+  if (targetWeek) {
+    for (const c of validDailyCheckins) {
+      if (c.week === targetWeek) {
+        weeklyCheckins[(new Date(`${c.dateIso}T00:00:00Z`).getUTCDay() + 6) % 7] = true;
+      }
+    }
   }
 
   const xpEarned = Math.max(existing.xpEarned, incoming.xpEarned);
   const longestStreak = Math.max(existing.longestStreak, incoming.longestStreak, streakDays);
 
-  // When a fresh-start device merges minor offline items (e.g. a bookmark) into an established profile,
-  // keep the established profile's settings/notifications/chat instead of overwriting with defaults.
-  const useExistingPrefs =
-    keepExistingPrefs ||
-    (incoming.isFreshStart && !existing.isFreshStart) ||
-    (!hasCoreProgress(incoming) && hasCoreProgress(existing));
+  // When a fresh-start device without core progress merges minor offline items (e.g. a bookmark) into
+  // an established profile, keep the established settings/notifications and ignore the default welcome chat.
+  const isIncomingWithoutCore =
+    keepExistingPrefs || (!hasCoreProgress(incoming) && hasCoreProgress(existing));
+  const useExistingPrefs = isIncomingWithoutCore || (incoming.isFreshStart && !existing.isFreshStart);
   const prefs = useExistingPrefs ? existing : incoming;
-  const notifications = useExistingPrefs
+  const readNotifIds = new Set(
+    (existing.notifications || [])
+      .filter((n) => isPlainObject(n) && typeof n.id === 'string' && n.unread === false)
+      .map((n) => n.id)
+  );
+  const notifications = isIncomingWithoutCore
     ? existing.notifications
-    : mergeById(existing.notifications, incoming.notifications);
-  const chatMessages = useExistingPrefs
-    ? existing.chatMessages
-    : mergeById(incoming.chatMessages, existing.chatMessages);
+    : mergeById(existing.notifications, incoming.notifications).map((n) =>
+        readNotifIds.has(n.id) ? { ...n, unread: false } : n
+      );
+  const incomingChat =
+    useExistingPrefs || (existing.chatMessages?.length ?? 0) > 0
+      ? (incoming.chatMessages || []).filter((m) => isPlainObject(m) && m.id !== 'welcome')
+      : incoming.chatMessages;
+  const chatMessages = mergeById(incomingChat, existing.chatMessages);
   const createdAt = existing.profile?.createdAt || incoming.profile?.createdAt || incoming.updatedAt;
 
   return {
@@ -1356,6 +1391,7 @@ export function mergeProfileBackups(
       completedStages,
       xpEarned,
       reviewsCompletedToday,
+      lastActiveDate,
       streakDays,
       xpToday,
       lastStreakDate,

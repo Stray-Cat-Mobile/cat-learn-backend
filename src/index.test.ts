@@ -1064,7 +1064,7 @@ test('mergeProfileBackups merges weeklyCheckins by ISO week plus chatMessages an
       streakDays: 3,
       lastStreakDate: '2026-12-16', // Wed (week of Mon 2026-12-14)
       weeklyCheckins: [false, true, true, false, false, false, false],
-      notifications: [{ id: 'n-1', title: 'A', body: '', time: '1m', read: false, icon: 'star' }],
+      notifications: [{ id: 'n-1', title: 'A', body: '', time: '1m', unread: false, icon: 'star' }],
       chatMessages: [
         { id: 'welcome', sender: 'ai', text: 'Hi' },
         { id: 'u-1', sender: 'user', text: 'First' },
@@ -1081,7 +1081,10 @@ test('mergeProfileBackups merges weeklyCheckins by ISO week plus chatMessages an
       streakDays: 1,
       lastStreakDate: '2026-12-14', // Mon (same week)
       weeklyCheckins: [true, false, false, false, false, false, false],
-      notifications: [{ id: 'n-2', title: 'B', body: '', time: '2m', read: false, icon: 'bell' }],
+      notifications: [
+        { id: 'n-1', title: 'A', body: '', time: '1m', unread: true, icon: 'star' },
+        { id: 'n-2', title: 'B', body: '', time: '2m', unread: true, icon: 'bell' },
+      ],
       chatMessages: [
         { id: 'welcome', sender: 'ai', text: 'Hi' },
         { id: 'u-2', sender: 'user', text: 'Second' },
@@ -1095,24 +1098,147 @@ test('mergeProfileBackups merges weeklyCheckins by ISO week plus chatMessages an
   const wedPlusMon = resolveUpsertProfileBackup('default', mon as unknown as Record<string, unknown>, wed, { baseUpdatedAt: '2026-12-14T00:00:00.000Z' });
   assert.deepEqual(wedPlusMon.weeklyCheckins, [true, true, true, false, false, false, false]);
   assert.deepEqual(wedPlusMon.chatMessages.map((m) => m.id), ['welcome', 'u-1', 'u-2']);
-  assert.deepEqual(wedPlusMon.notifications.map((n) => n.id), ['n-2', 'n-1']);
+  assert.deepEqual(wedPlusMon.notifications.map((n) => n.id), ['n-1', 'n-2']);
+  // Already-read notification stays read even when stale incoming sends unread: true
+  assert.equal(wedPlusMon.notifications.find((n) => n.id === 'n-1')?.unread, false);
+  assert.equal(wedPlusMon.notifications.find((n) => n.id === 'n-2')?.unread, true);
 
   const monPlusWed = resolveUpsertProfileBackup('default', wed as unknown as Record<string, unknown>, mon, { baseUpdatedAt: '2026-12-14T00:00:00.000Z' });
   assert.deepEqual(monPlusWed.weeklyCheckins, [true, true, true, false, false, false, false]);
+  assert.equal(monPlusWed.notifications.find((n) => n.id === 'n-1')?.unread, false);
 
-  // Prior-week conflict keeps the newer week's strip
+  // Prior-week conflict keeps the newer week's strip and lastActiveDate stays on the winning date
   const priorWeek = normalizeBackupPayload(
     'default',
     {
       isFreshStart: true,
       xpEarned: 50,
       streakDays: 2,
+      reviewsCompletedToday: 0,
       lastStreakDate: '2026-12-07', // Mon of prior week
+      profile: { lastActiveDate: '2026-12-07' },
       weeklyCheckins: [true, false, false, false, true, false, true],
     },
     null,
     '2026-12-07T10:00:00.000Z'
   );
-  const wedVsPrior = resolveUpsertProfileBackup('default', priorWeek as unknown as Record<string, unknown>, wed, { baseUpdatedAt: '2026-12-07T00:00:00.000Z' });
+  const wedWithReviews = { ...wed, reviewsCompletedToday: 12, profile: { ...wed.profile, reviewsCompletedToday: 12, lastActiveDate: '2026-12-16' } };
+  const wedVsPrior = resolveUpsertProfileBackup('default', priorWeek as unknown as Record<string, unknown>, wedWithReviews, { baseUpdatedAt: '2026-12-07T00:00:00.000Z' });
   assert.deepEqual(wedVsPrior.weeklyCheckins, [false, true, true, false, false, false, false]);
+  assert.equal(wedVsPrior.reviewsCompletedToday, 12);
+  assert.equal(wedVsPrior.profile.lastActiveDate, '2026-12-16');
+
+  // Active fresh device merging into legacy isFreshStart:false keeps prefs, keeps new alerts/chat, skips welcome, and advances lastActiveDate
+  const legacy = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: false,
+      learnerName: 'Legacy',
+      xpEarned: 100,
+      lastStreakDate: '2026-12-10',
+      profile: { lastActiveDate: '2026-12-10' },
+      notifications: [],
+      chatMessages: [],
+      dailyCheckins: [{ dateIso: '2026-12-14', completedMinutes: 10, reviewsCount: 1 }], // iOS back-filled Mon without updating lastStreakDate
+      weeklyCheckins: [true, false, false, false, false, false, false],
+    },
+    null,
+    '2026-12-10T10:00:00.000Z'
+  );
+  const activeFresh = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      learnerName: 'New',
+      xpEarned: 50,
+      reviewsCompletedToday: 4,
+      lastStreakDate: '2026-12-16',
+      profile: { lastActiveDate: '2026-12-16' },
+      notifications: [{ id: 'n-fresh', title: 'Streak', body: '', time: 'now', unread: true, icon: 'flame' }],
+      chatMessages: [
+        { id: 'welcome', sender: 'ai', text: 'Hi' },
+        { id: 'u-fresh', sender: 'user', text: 'Hello' },
+      ],
+      dailyCheckins: [{ dateIso: '2026-12-16', completedMinutes: 5, reviewsCount: 4 }],
+      weeklyCheckins: [false, false, true, false, false, false, false],
+    },
+    legacy,
+    { baseUpdatedAt: '2026-12-09T00:00:00.000Z' },
+    '2026-12-16T12:00:00.000Z'
+  );
+  assert.equal(activeFresh.learnerName, 'Legacy');
+  assert.equal(activeFresh.profile.lastActiveDate, '2026-12-16');
+  assert.equal(activeFresh.reviewsCompletedToday, 4);
+  assert.deepEqual(activeFresh.notifications.map((n) => n.id), ['n-fresh']);
+  assert.deepEqual(activeFresh.chatMessages.map((m) => m.id), ['u-fresh']);
+  // Back-filled Monday from legacy dailyCheckins is preserved alongside Wednesday
+  assert.deepEqual(activeFresh.weeklyCheckins, [true, false, true, false, false, false, false]);
+
+  // Back-filled dailyCheckins in a strictly newer week than both lastStreakDates starts a clean week strip
+  const newerBackfill = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: false,
+      xpEarned: 120,
+      lastStreakDate: '2026-12-09',
+      weeklyCheckins: [false, false, true, false, false, false, false],
+      dailyCheckins: [],
+    },
+    legacy,
+    { baseUpdatedAt: '2026-12-08T00:00:00.000Z' },
+    '2026-12-14T12:00:00.000Z'
+  );
+  assert.deepEqual(newerBackfill.weeklyCheckins, [true, false, false, false, false, false, false]);
+
+  // iOS-synced chat (no welcome) merged with Web chat does not insert welcome mid-thread,
+  // and a 0-XP fresh device preserves real messages while dropping welcome and default welcome notifications
+  const iosExisting = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 200,
+      lastStreakDate: '2026-12-16',
+      notifications: [{ id: 'n-keep', title: 'Keep', body: '', time: '1m', unread: true, icon: 'star' }],
+      chatMessages: [
+        { id: 'u-1', sender: 'user', text: 'One' },
+        { id: 'a-1', sender: 'ai', text: 'Reply' },
+      ],
+    },
+    null,
+    '2026-12-16T10:00:00.000Z'
+  );
+  const webConflict = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 100,
+      lastStreakDate: '2026-12-15',
+      chatMessages: [
+        { id: 'welcome', sender: 'ai', text: 'Hi' },
+        { id: 'u-1', sender: 'user', text: 'One' },
+        { id: 'u-2', sender: 'user', text: 'Two' },
+      ],
+    },
+    iosExisting,
+    { baseUpdatedAt: '2026-12-14T00:00:00.000Z' }
+  );
+  assert.deepEqual(webConflict.chatMessages.map((m) => m.id), ['u-1', 'a-1', 'u-2']);
+
+  const freshMinorWithChat = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 0,
+      savedGrammarIds: ['g-1'],
+      notifications: [{ id: 'n-welcome', title: 'Welcome', body: '', time: 'now', unread: true, icon: 'bell' }],
+      chatMessages: [
+        { id: 'welcome', sender: 'ai', text: 'Hi' },
+        { id: 'u-9', sender: 'user', text: 'Question' },
+      ],
+    },
+    iosExisting,
+    undefined
+  );
+  assert.deepEqual(freshMinorWithChat.notifications.map((n) => n.id), ['n-keep']);
+  assert.deepEqual(freshMinorWithChat.chatMessages.map((m) => m.id), ['u-1', 'a-1', 'u-9']);
 });
