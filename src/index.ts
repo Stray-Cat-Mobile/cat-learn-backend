@@ -12,6 +12,7 @@ import {
   getCurriculumBundle,
   getMongoHealth,
   getOrCreateProfileBootstrap,
+  isPlainObject,
   syncCurriculumBundle,
   upsertGrammarPointInCurriculum,
   upsertProfileBackup,
@@ -41,11 +42,8 @@ function resolveAllowedOrigin(requestOrigin: string | undefined): string | null 
 const AI_TIMEOUT_MS = 30_000;
 const TTS_TIMEOUT_MS = 20_000;
 const MAX_TTS_AUDIO_BYTES = 10 * 1024 * 1024;
+const MAX_TTS_ERROR_BYTES = 64 * 1024;
 const VOICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
 
 function isTimeoutError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -698,8 +696,10 @@ export function createApp(options: CreateAppOptions = {}) {
       );
 
       if (!upstream.ok) {
-        const errText = await upstream.text().catch(() => 'ElevenLabs TTS error');
-        res.status(upstream.status).json({ error: errText.slice(0, 1000) });
+        const errBuf = await readBoundedBuffer(upstream, MAX_TTS_ERROR_BYTES).catch(() => null);
+        const errText =
+          (errBuf ? errBuf.toString('utf8').slice(0, 1000) : '') || 'ElevenLabs TTS error';
+        res.status(upstream.status).json({ error: errText });
         return;
       }
 
