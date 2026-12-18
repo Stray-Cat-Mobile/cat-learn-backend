@@ -1054,3 +1054,65 @@ test('merge preserves prefs on isFreshStart:true profiles, newer custom flashcar
   assert.equal(staleConflict.practicedCharDetails[0].strokeCount, 5);
   assert.equal(staleConflict.practicedCharDetails[0].practicedAt, '2026-12-18T12:00:00.000Z');
 });
+
+test('mergeProfileBackups merges weeklyCheckins by ISO week plus chatMessages and notifications', () => {
+  const wed = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 150,
+      streakDays: 3,
+      lastStreakDate: '2026-12-16', // Wed (week of Mon 2026-12-14)
+      weeklyCheckins: [false, true, true, false, false, false, false],
+      notifications: [{ id: 'n-1', title: 'A', body: '', time: '1m', read: false, icon: 'star' }],
+      chatMessages: [
+        { id: 'welcome', sender: 'ai', text: 'Hi' },
+        { id: 'u-1', sender: 'user', text: 'First' },
+      ],
+    },
+    null,
+    '2026-12-16T10:00:00.000Z'
+  );
+  const mon = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 50,
+      streakDays: 1,
+      lastStreakDate: '2026-12-14', // Mon (same week)
+      weeklyCheckins: [true, false, false, false, false, false, false],
+      notifications: [{ id: 'n-2', title: 'B', body: '', time: '2m', read: false, icon: 'bell' }],
+      chatMessages: [
+        { id: 'welcome', sender: 'ai', text: 'Hi' },
+        { id: 'u-2', sender: 'user', text: 'Second' },
+      ],
+    },
+    null,
+    '2026-12-14T10:00:00.000Z'
+  );
+
+  // Same-week conflict (Wed server, Mon incoming) and reverse (Mon server, Wed incoming) both OR all 7 slots
+  const wedPlusMon = resolveUpsertProfileBackup('default', mon as unknown as Record<string, unknown>, wed, { baseUpdatedAt: '2026-12-14T00:00:00.000Z' });
+  assert.deepEqual(wedPlusMon.weeklyCheckins, [true, true, true, false, false, false, false]);
+  assert.deepEqual(wedPlusMon.chatMessages.map((m) => m.id), ['welcome', 'u-1', 'u-2']);
+  assert.deepEqual(wedPlusMon.notifications.map((n) => n.id), ['n-2', 'n-1']);
+
+  const monPlusWed = resolveUpsertProfileBackup('default', wed as unknown as Record<string, unknown>, mon, { baseUpdatedAt: '2026-12-14T00:00:00.000Z' });
+  assert.deepEqual(monPlusWed.weeklyCheckins, [true, true, true, false, false, false, false]);
+
+  // Prior-week conflict keeps the newer week's strip
+  const priorWeek = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 50,
+      streakDays: 2,
+      lastStreakDate: '2026-12-07', // Mon of prior week
+      weeklyCheckins: [true, false, false, false, true, false, true],
+    },
+    null,
+    '2026-12-07T10:00:00.000Z'
+  );
+  const wedVsPrior = resolveUpsertProfileBackup('default', priorWeek as unknown as Record<string, unknown>, wed, { baseUpdatedAt: '2026-12-07T00:00:00.000Z' });
+  assert.deepEqual(wedVsPrior.weeklyCheckins, [false, true, true, false, false, false, false]);
+});

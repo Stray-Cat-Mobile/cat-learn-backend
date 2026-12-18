@@ -1033,6 +1033,16 @@ function pickNewerIso(a: string, b: string): string {
   return b >= a ? b : a;
 }
 
+function getWeekMondayIso(dateIso: string): string {
+  if (!dateIso) return '';
+  const ms = Date.parse(`${dateIso}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const offset = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - offset);
+  return d.toISOString().slice(0, 10);
+}
+
 function isIncomingNewerReview(
   prev: { lastReviewedAt?: unknown; reviewsCount?: unknown },
   inc: { lastReviewedAt?: unknown; reviewsCount?: unknown }
@@ -1274,17 +1284,37 @@ export function mergeProfileBackups(
     b.dateIso.localeCompare(a.dateIso)
   );
 
+  const existingWeek = getWeekMondayIso(existingDate);
+  const incomingWeek = getWeekMondayIso(incomingDate);
+  const existingWeekly = asWeeklyCheckins(existing.weeklyCheckins);
+  const incomingWeekly = asWeeklyCheckins(incoming.weeklyCheckins);
+  let weeklyCheckins: boolean[];
+  if (existingWeek && incomingWeek && existingWeek !== incomingWeek) {
+    weeklyCheckins = existingWeek > incomingWeek ? existingWeekly : incomingWeekly;
+  } else if (existingWeek && !incomingWeek) {
+    weeklyCheckins = existingWeekly;
+  } else if (!existingWeek && incomingWeek) {
+    weeklyCheckins = incomingWeekly;
+  } else {
+    weeklyCheckins = existingWeekly.map((v, i) => Boolean(v || incomingWeekly[i]));
+  }
+
   const xpEarned = Math.max(existing.xpEarned, incoming.xpEarned);
   const longestStreak = Math.max(existing.longestStreak, incoming.longestStreak, streakDays);
 
   // When a fresh-start device merges minor offline items (e.g. a bookmark) into an established profile,
   // keep the established profile's settings/notifications/chat instead of overwriting with defaults.
-  const prefs =
+  const useExistingPrefs =
     keepExistingPrefs ||
     (incoming.isFreshStart && !existing.isFreshStart) ||
-    (!hasCoreProgress(incoming) && hasCoreProgress(existing))
-      ? existing
-      : incoming;
+    (!hasCoreProgress(incoming) && hasCoreProgress(existing));
+  const prefs = useExistingPrefs ? existing : incoming;
+  const notifications = useExistingPrefs
+    ? existing.notifications
+    : mergeById(existing.notifications, incoming.notifications);
+  const chatMessages = useExistingPrefs
+    ? existing.chatMessages
+    : mergeById(incoming.chatMessages, existing.chatMessages);
   const createdAt = existing.profile?.createdAt || incoming.profile?.createdAt || incoming.updatedAt;
 
   return {
@@ -1305,6 +1335,9 @@ export function mergeProfileBackups(
     practicedCharDetails,
     studyHistory,
     dailyCheckins,
+    weeklyCheckins,
+    notifications,
+    chatMessages,
     completedStages,
     grammarProgress,
     xpEarned,
