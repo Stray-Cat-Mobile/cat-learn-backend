@@ -384,7 +384,8 @@ test('mergeProfileBackups keeps best stats/newer grammarProgress and explicit re
   assert.equal(freshPush.lastStreakDate, '2026-12-16');
   assert.equal(freshPush.streakFreezes, 1);
   assert.equal(freshPush.profile.streakDays, 5);
-  assert.equal(freshPush.updatedAt, '2026-12-17T01:00:00.000Z');
+  assert.equal(freshPush, existingWithExtras);
+  assert.equal(freshPush.updatedAt, existingWithExtras.updatedAt);
   assert.ok(freshPush.completedStages.s1);
   assert.ok(freshPush.grammarProgress.g1);
   assert.deepEqual(freshPush.savedGrammarIds, ['jlpt-n5-wa']);
@@ -864,4 +865,192 @@ test('matching baseUpdatedAt persists deletes/downgrades, still blocks empty fre
     '2026-12-18T00:05:00.000Z'
   );
   assert.deepEqual(removedOnly.savedGrammarIds, []);
+});
+
+test('merge preserves prefs on isFreshStart:true profiles, newer custom flashcard SRS, and duplicate-key quiz/listening/char entries', () => {
+  const newLearner = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 300,
+      learnerName: 'Sakura',
+      darkMode: true,
+      dailyXpGoal: 120,
+      lastStreakDate: '2026-12-18',
+      streakDays: 2,
+      chatMessages: [{ id: 'm1', sender: 'user', text: 'Keep me' }],
+      customFlashcards: [
+        {
+          id: 'fc-1',
+          track: 'jlpt',
+          lang: 'ja-JP',
+          stage: 'N5',
+          pattern: 'は',
+          pos: 'p',
+          meaning: 'topic',
+          nuance: '',
+          jp: '',
+          en: '',
+          isCustom: true,
+          srsStageNum: 4,
+          reviewsCount: 3,
+          correctCount: 3,
+          lastReviewedAt: '2026-12-18T12:00:00.000Z',
+          dueAt: '2026-12-20T12:00:00.000Z',
+        },
+        {
+          id: 'fc-tie',
+          track: 'jlpt',
+          lang: 'ja-JP',
+          stage: 'N5',
+          pattern: 'が',
+          pos: 'p',
+          meaning: 'old meaning',
+          nuance: '',
+          jp: '',
+          en: '',
+          isCustom: true,
+        },
+      ],
+      customQuizzes: {
+        jlpt: [
+          { cat: 'N5', prompt: 'Q1', en: 'old', options: ['a', 'b', 'c', 'd'], answer: 0 },
+          { cat: 'N5', prompt: 'Q2', en: 'keep', options: ['a', 'b', 'c', 'd'], answer: 1 },
+        ],
+      },
+      listeningProgress: [
+        {
+          track: 'jlpt',
+          episodeId: 'ep-1',
+          comprehensionPassed: false,
+          selectedAnswer: 2,
+          bestShadowScore: 70,
+          attemptsCount: 2,
+          updatedAt: '2026-12-18T12:00:00.000Z',
+        },
+      ],
+      practicedCharDetails: [
+        {
+          track: 'jlpt',
+          charKey: 'あ',
+          strokeCount: 3,
+          practicedAt: '2026-12-18T12:00:00.000Z',
+        },
+      ],
+    },
+    null,
+    '2026-12-18T12:00:00.000Z'
+  );
+
+  // Fresh device (isFreshStart: true, 0 XP, 1 bookmark) preserves settings/chat even when established profile has isFreshStart: true
+  const bookmarkPush = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 0,
+      learnerName: 'Kenji',
+      darkMode: false,
+      dailyXpGoal: 50,
+      savedGrammarIds: ['g-new'],
+      chatMessages: [{ id: 'welcome', sender: 'ai', text: 'Hi' }],
+    },
+    newLearner,
+    undefined,
+    '2026-12-18T12:05:00.000Z'
+  );
+  assert.equal(bookmarkPush.learnerName, 'Sakura');
+  assert.equal(bookmarkPush.darkMode, true);
+  assert.equal(bookmarkPush.dailyXpGoal, 120);
+  assert.deepEqual(bookmarkPush.chatMessages, [{ id: 'm1', sender: 'user', text: 'Keep me' }]);
+  assert.deepEqual(bookmarkPush.savedGrammarIds, ['g-new']);
+
+  // Stale device conflict preserves newer flashcard SRS, lets tie keep incoming edit, and merges duplicate quiz/listening/char entries
+  const staleConflict = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 150,
+      customFlashcards: [
+        {
+          id: 'fc-1',
+          track: 'jlpt',
+          lang: 'ja-JP',
+          stage: 'N5',
+          pattern: 'は',
+          pos: 'p',
+          meaning: 'topic',
+          nuance: '',
+          jp: '',
+          en: '',
+          isCustom: true,
+          srsStageNum: 1,
+          reviewsCount: 0,
+        },
+        {
+          id: 'fc-tie',
+          track: 'jlpt',
+          lang: 'ja-JP',
+          stage: 'N5',
+          pattern: 'が',
+          pos: 'p',
+          meaning: 'edited meaning',
+          nuance: '',
+          jp: '',
+          en: '',
+          isCustom: true,
+        },
+      ],
+      customQuizzes: {
+        jlpt: [
+          { cat: 'N5', prompt: 'Q1', en: 'updated', options: ['a', 'b', 'c', 'd'], answer: 0 },
+          { cat: 'N5', prompt: 'Q3', en: 'new', options: ['a', 'b', 'c', 'd'], answer: 2 },
+        ],
+      },
+      listeningProgress: [
+        {
+          track: 'jlpt',
+          episodeId: 'ep-1',
+          comprehensionPassed: true,
+          selectedAnswer: 0,
+          bestShadowScore: 95,
+          attemptsCount: 1,
+          updatedAt: '2026-12-18T10:00:00.000Z',
+        },
+      ],
+      practicedCharDetails: [
+        {
+          track: 'jlpt',
+          charKey: 'あ',
+          strokeCount: 5,
+          practicedAt: '2026-12-18T09:00:00.000Z',
+        },
+      ],
+    },
+    newLearner,
+    { baseUpdatedAt: '2026-12-18T10:00:00.000Z' },
+    '2026-12-18T12:10:00.000Z'
+  );
+  const fc1 = staleConflict.customFlashcards.find((c) => c.id === 'fc-1');
+  assert.equal(fc1?.srsStageNum, 4);
+  assert.equal(fc1?.reviewsCount, 3);
+  assert.equal(fc1?.lastReviewedAt, '2026-12-18T12:00:00.000Z');
+  assert.equal(fc1?.dueAt, '2026-12-20T12:00:00.000Z');
+  assert.equal(
+    staleConflict.customFlashcards.find((c) => c.id === 'fc-tie')?.meaning,
+    'edited meaning'
+  );
+  assert.deepEqual(
+    staleConflict.customQuizzes.jlpt?.map((q) => q.prompt),
+    ['Q1', 'Q3', 'Q2']
+  );
+  assert.equal(staleConflict.customQuizzes.jlpt?.[0].en, 'updated');
+  assert.equal(staleConflict.listeningProgress.length, 1);
+  assert.equal(staleConflict.listeningProgress[0].selectedAnswer, 2);
+  assert.equal(staleConflict.listeningProgress[0].comprehensionPassed, true);
+  assert.equal(staleConflict.listeningProgress[0].bestShadowScore, 95);
+  assert.equal(staleConflict.listeningProgress[0].attemptsCount, 2);
+  assert.equal(staleConflict.listeningProgress[0].updatedAt, '2026-12-18T12:00:00.000Z');
+  assert.equal(staleConflict.practicedCharDetails.length, 1);
+  assert.equal(staleConflict.practicedCharDetails[0].strokeCount, 5);
+  assert.equal(staleConflict.practicedCharDetails[0].practicedAt, '2026-12-18T12:00:00.000Z');
 });
