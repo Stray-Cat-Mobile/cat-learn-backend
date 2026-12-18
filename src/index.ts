@@ -12,6 +12,7 @@ import {
   getCurriculumBundle,
   getMongoHealth,
   getOrCreateProfileBootstrap,
+  isPlainObject,
   syncCurriculumBundle,
   upsertGrammarPointInCurriculum,
   upsertProfileBackup,
@@ -38,7 +39,59 @@ function resolveAllowedOrigin(requestOrigin: string | undefined): string | null 
   return requestOrigin && allowList.includes(requestOrigin) ? requestOrigin : null;
 }
 
-function resolveGeminiModel(requestedModel?: string): string | null {
+const AI_TIMEOUT_MS = 30_000;
+const TTS_TIMEOUT_MS = 20_000;
+const MAX_TTS_AUDIO_BYTES = 10 * 1024 * 1024;
+const MAX_TTS_ERROR_BYTES = 64 * 1024;
+const VOICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function isTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'TimeoutError' || name === 'AbortError';
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === 'string';
+}
+
+async function readBoundedBuffer(res: globalThis.Response, maxBytes: number): Promise<Buffer | null> {
+  const rawLength = res.headers.get('content-length');
+  if (rawLength !== null) {
+    const declared = Number(rawLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.byteLength > maxBytes ? null : buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function resolveGeminiModel(requestedModel?: unknown): string | null {
+  if (requestedModel !== undefined && typeof requestedModel !== 'string') {
+    return null;
+  }
   const envModel = (process.env.GEMINI_MODEL || '').trim();
   const trimmed = typeof requestedModel === 'string' ? requestedModel.trim() : '';
   if (!trimmed) {
@@ -57,8 +110,10 @@ function isAuthRequired(isProduction: boolean): boolean {
   return Boolean(token || (isProduction && !allowUnauth));
 }
 
-function getGeminiClient(overrideKey?: string): GoogleGenAI {
-  const apiKey = (overrideKey || '').trim() || (process.env.GEMINI_API_KEY || '').trim();
+function getGeminiClient(overrideKey?: unknown): GoogleGenAI {
+  const apiKey =
+    (typeof overrideKey === 'string' ? overrideKey.trim() : '') ||
+    (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error(
       'GEMINI_API_KEY is not configured on the backend server. Set GEMINI_API_KEY in .env or add a key in app Settings.'
@@ -147,7 +202,7 @@ export function createApp(options: CreateAppOptions = {}) {
     next();
   });
 
-  app.use('/api/ai', (req, res, next) => {
+  app.use(['/api/ai', '/api/tts'], (req, res, next) => {
     const limit = Math.max(1, Math.floor(Number(process.env.AI_RATE_LIMIT_PER_MIN) || 30));
     const cfIp = proxyConfig.trustCloudflare ? (req.header('cf-connecting-ip') || '').trim() : '';
     const key = cfIp || req.ip || req.socket.remoteAddress || 'unknown';
@@ -304,35 +359,57 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.post('/api/ai/chat', async (req, res) => {
     try {
-      const body = req.body as {
-        track?: string;
-        message?: string;
-        history?: Array<{ sender: 'user' | 'ai'; text: string }>;
-        translationLang?: string;
-        apiKey?: string;
-        model?: string;
-      };
+      if (!isPlainObject(req.body)) {
+        res.status(400).json({ error: 'Invalid JSON request body.' });
+        return;
+      }
+      const body = req.body;
       const modelName = resolveGeminiModel(body.model);
       if (!modelName) {
         res.status(400).json({ error: 'Unsupported Gemini model.' });
         return;
       }
-
-      const message = (body.message || '').trim();
+      if (!isOptionalString(body.apiKey)) {
+        res.status(400).json({ error: 'apiKey must be a string.' });
+        return;
+      }
+      if (!isOptionalString(body.track) || !isOptionalString(body.translationLang)) {
+        res.status(400).json({ error: 'track and translationLang must be strings.' });
+        return;
+      }
+      if (typeof body.message !== 'string') {
+        res.status(400).json({ error: 'Please enter a question for the AI tutor.' });
+        return;
+      }
+      const message = body.message.trim();
       if (!message) {
         res.status(400).json({ error: 'Please enter a question for the AI tutor.' });
         return;
       }
+      if (message.length > 8000) {
+        res.status(400).json({ error: 'Message exceeds maximum length of 8000 characters.' });
+        return;
+      }
+      if (body.history !== undefined && !Array.isArray(body.history)) {
+        res.status(400).json({ error: 'History must be an array.' });
+        return;
+      }
 
-      const track = body.track && TRACK_LABELS[body.track] ? body.track : 'jlpt';
+      const track = body.track && Object.hasOwn(TRACK_LABELS, body.track) ? body.track : 'jlpt';
       const trackName = TRACK_LABELS[track];
-      const transLang = body.translationLang || 'English';
+      const transLang = body.translationLang?.trim() || 'English';
+      if (transLang.length > 100) {
+        res.status(400).json({ error: 'translationLang exceeds maximum length.' });
+        return;
+      }
+
+      const recentHistory = (Array.isArray(body.history) ? body.history : [])
+        .filter((m): m is Record<string, unknown> => isPlainObject(m) && typeof m.text === 'string')
+        .slice(-6)
+        .map((m) => `${m.sender === 'user' ? 'Learner' : 'Tutor'}: ${(m.text as string).slice(0, 4000)}`)
+        .join('\n');
 
       const ai = getGeminiClient(body.apiKey);
-      const recentHistory = (body.history || [])
-        .slice(-6)
-        .map((m) => `${m.sender === 'user' ? 'Learner' : 'Tutor'}: ${m.text}`)
-        .join('\n');
 
       const prompt = recentHistory
         ? `Recent conversation:\n${recentHistory}\n\nLearner's new question: ${message}`
@@ -342,6 +419,7 @@ export function createApp(options: CreateAppOptions = {}) {
         model: modelName,
         contents: prompt,
         config: {
+          abortSignal: AbortSignal.timeout(AI_TIMEOUT_MS),
           systemInstruction: `You are Cat-learn AI, a warm, concise, expert ${trackName} grammar and vocabulary tutor. Explain nuances clearly, provide 2-3 natural example sentences with ${transLang} translations and readings where helpful, and keep formatting clean and easy to scan on mobile and desktop.`,
         },
       });
@@ -352,6 +430,10 @@ export function createApp(options: CreateAppOptions = {}) {
           'I could not generate an explanation. Please try rephrasing your question.',
       });
     } catch (err) {
+      if (isTimeoutError(err)) {
+        res.status(504).json({ error: 'AI service request timed out.' });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Unexpected server error';
       const status = msg.includes('not configured') ? 503 : 500;
       res.status(status).json({ error: msg });
@@ -360,28 +442,47 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.post('/api/ai/generate', async (req, res) => {
     try {
-      const body = req.body as {
-        track?: string;
-        type?: 'flashcards' | 'quiz' | 'news';
-        level?: string;
-        topic?: string;
-        translationLang?: string;
-        apiKey?: string;
-        model?: string;
-      };
+      if (!isPlainObject(req.body)) {
+        res.status(400).json({ error: 'Invalid JSON request body.' });
+        return;
+      }
+      const body = req.body;
 
       const modelName = resolveGeminiModel(body.model);
       if (!modelName) {
         res.status(400).json({ error: 'Unsupported Gemini model.' });
         return;
       }
+      if (
+        !isOptionalString(body.apiKey) ||
+        !isOptionalString(body.track) ||
+        !isOptionalString(body.level) ||
+        !isOptionalString(body.topic) ||
+        !isOptionalString(body.translationLang)
+      ) {
+        res.status(400).json({ error: 'Invalid parameter type.' });
+        return;
+      }
+      if (
+        body.type !== undefined &&
+        body.type !== 'flashcards' &&
+        body.type !== 'quiz' &&
+        body.type !== 'news'
+      ) {
+        res.status(400).json({ error: 'Invalid generation type.' });
+        return;
+      }
 
-      const track = body.track && TRACK_LABELS[body.track] ? body.track : 'jlpt';
+      const track = body.track && Object.hasOwn(TRACK_LABELS, body.track) ? body.track : 'jlpt';
       const trackName = TRACK_LABELS[track];
       const type = body.type || 'flashcards';
-      const level = (body.level || 'JLPT N5').trim();
-      const topic = (body.topic || 'Daily Life & Work').trim();
-      const transLang = body.translationLang || 'English';
+      const level = body.level?.trim() || 'JLPT N5';
+      const topic = body.topic?.trim() || 'Daily Life & Work';
+      const transLang = body.translationLang?.trim() || 'English';
+      if (level.length > 100 || topic.length > 500 || transLang.length > 100) {
+        res.status(400).json({ error: 'Input exceeds maximum length.' });
+        return;
+      }
 
       const ai = getGeminiClient(body.apiKey);
 
@@ -390,6 +491,7 @@ export function createApp(options: CreateAppOptions = {}) {
           model: modelName,
           contents: `Generate 3 high-yield ${trackName} study flashcards at level "${level}" about topic "${topic}". Provide meanings and translations in ${transLang}.`,
           config: {
+            abortSignal: AbortSignal.timeout(AI_TIMEOUT_MS),
             systemInstruction: `You create concise, accurate ${trackName} grammar/vocabulary flashcards. Return valid JSON matching the schema.`,
             responseMimeType: 'application/json',
             responseSchema: {
@@ -438,6 +540,7 @@ export function createApp(options: CreateAppOptions = {}) {
           model: modelName,
           contents: `Generate 3 multiple-choice ${trackName} mini-test questions at level "${level}" on topic "${topic}". Include a fill-in-the-blank prompt, ${transLang} hint, and 4 options with 1 correct answer index (0-3).`,
           config: {
+            abortSignal: AbortSignal.timeout(AI_TIMEOUT_MS),
             systemInstruction: `You create accurate ${trackName} exam-style multiple choice questions. Return valid JSON matching the schema.`,
             responseMimeType: 'application/json',
             responseSchema: {
@@ -482,6 +585,7 @@ export function createApp(options: CreateAppOptions = {}) {
         model: modelName,
         contents: `Write a short graded news article in ${trackName} at level "${level}" about "${topic}". Include 2 short paragraphs, a ${transLang} translation, and 2 key highlighted words/grammar points with readings and meanings.`,
         config: {
+          abortSignal: AbortSignal.timeout(AI_TIMEOUT_MS),
           systemInstruction: `You are a graded news editor for ${trackName} learners. Return valid JSON matching the schema.`,
           responseMimeType: 'application/json',
           responseSchema: {
@@ -514,6 +618,14 @@ export function createApp(options: CreateAppOptions = {}) {
       const parsed = JSON.parse((response.text ?? '{}').trim());
       res.json({ type, level, topic, data: parsed });
     } catch (err) {
+      if (isTimeoutError(err)) {
+        res.status(504).json({ error: 'AI service request timed out.' });
+        return;
+      }
+      if (err instanceof SyntaxError) {
+        res.status(502).json({ error: 'Invalid JSON returned by AI service.' });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Unexpected server error';
       const status = msg.includes('not configured') ? 503 : 500;
       res.status(status).json({ error: msg });
@@ -522,19 +634,39 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.post('/api/tts/elevenlabs', async (req, res) => {
     try {
-      const body = req.body as {
-        text?: string;
-        apiKey?: string;
-        voiceId?: string;
-        model?: string;
-      };
-      const text = (body.text || '').trim();
-      const apiKey = (body.apiKey || '').trim() || (process.env.ELEVENLABS_API_KEY || '').trim();
-      const voiceId = (body.voiceId || '').trim() || 'EXAVITQu4vr4xnSDxMaL';
-      const model = (body.model || '').trim() || 'eleven_multilingual_v2';
+      if (!isPlainObject(req.body)) {
+        res.status(400).json({ error: 'Invalid JSON request body.' });
+        return;
+      }
+      const body = req.body;
+      if (
+        !isOptionalString(body.text) ||
+        !isOptionalString(body.apiKey) ||
+        !isOptionalString(body.voiceId) ||
+        !isOptionalString(body.model)
+      ) {
+        res.status(400).json({ error: 'Invalid parameter type.' });
+        return;
+      }
+      const text = (body.text ?? '').trim();
+      const apiKey = (body.apiKey ?? '').trim() || (process.env.ELEVENLABS_API_KEY || '').trim();
+      const voiceId = (body.voiceId ?? '').trim() || 'EXAVITQu4vr4xnSDxMaL';
+      const model = (body.model ?? '').trim() || 'eleven_multilingual_v2';
 
       if (!text) {
         res.status(400).json({ error: 'Text is required.' });
+        return;
+      }
+      if (text.length > 5000) {
+        res.status(400).json({ error: 'Text exceeds maximum length of 5000 characters.' });
+        return;
+      }
+      if (!VOICE_ID_RE.test(voiceId)) {
+        res.status(400).json({ error: 'Invalid voiceId.' });
+        return;
+      }
+      if (model.length > 100) {
+        res.status(400).json({ error: 'Model exceeds maximum length.' });
         return;
       }
       if (!apiKey) {
@@ -546,6 +678,7 @@ export function createApp(options: CreateAppOptions = {}) {
         `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
         {
           method: 'POST',
+          signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
           headers: {
             'xi-api-key': apiKey,
             'Content-Type': 'application/json',
@@ -563,15 +696,25 @@ export function createApp(options: CreateAppOptions = {}) {
       );
 
       if (!upstream.ok) {
-        const errText = await upstream.text().catch(() => 'ElevenLabs TTS error');
+        const errBuf = await readBoundedBuffer(upstream, MAX_TTS_ERROR_BYTES).catch(() => null);
+        const errText =
+          (errBuf ? errBuf.toString('utf8').slice(0, 1000) : '') || 'ElevenLabs TTS error';
         res.status(upstream.status).json({ error: errText });
         return;
       }
 
-      const audioBuf = Buffer.from(await upstream.arrayBuffer());
+      const audioBuf = await readBoundedBuffer(upstream, MAX_TTS_AUDIO_BYTES);
+      if (!audioBuf) {
+        res.status(502).json({ error: 'TTS audio response exceeds size limit.' });
+        return;
+      }
       res.setHeader('Content-Type', 'audio/mpeg');
       res.send(audioBuf);
     } catch (err) {
+      if (isTimeoutError(err)) {
+        res.status(504).json({ error: 'TTS service request timed out.' });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Unexpected TTS proxy error';
       res.status(500).json({ error: msg });
     }

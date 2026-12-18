@@ -18,6 +18,7 @@ const ENV_KEYS = [
   'TRUST_PROXY',
   'GEMINI_API_KEY',
   'GEMINI_MODEL',
+  'ELEVENLABS_API_KEY',
   'MONGODB_URI',
   'NODE_ENV',
 ] as const;
@@ -1382,4 +1383,300 @@ test('mergeProfileBackups merges weeklyCheckins by ISO week plus chatMessages an
   assert.equal(freshBackfillMerge.darkMode, true);
   assert.deepEqual(freshBackfillMerge.notifications.map((n) => n.id), ['n-keep']);
   assert.deepEqual(freshBackfillMerge.dailyCheckins.map((c) => c.dateIso), ['2026-12-14']);
+});
+
+test('non-welcome chatMessages count as profile data without overriding established prefs', () => {
+  const chatOnly = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 0,
+      chatMessages: [
+        { id: 'welcome', sender: 'AI', text: 'Hi', isUser: false },
+        { id: 'u-1', sender: 'You', text: 'Explain は vs が', isUser: true },
+      ],
+    },
+    null,
+    '2026-12-17T08:00:00.000Z'
+  );
+
+  // Stale empty fresh push does not wipe saved chat messages
+  const staleWipe = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: true, xpEarned: 0, chatMessages: [{ id: 'welcome', sender: 'AI', text: 'Hi', isUser: false }] },
+    chatOnly,
+    undefined,
+    '2026-12-17T08:05:00.000Z'
+  );
+  assert.equal(staleWipe, chatOnly);
+
+  // Matching-base clear succeeds when there is no core progress
+  const cleared = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: true, xpEarned: 0, chatMessages: [{ id: 'welcome', sender: 'AI', text: 'Hi', isUser: false }] },
+    chatOnly,
+    { baseUpdatedAt: chatOnly.updatedAt },
+    '2026-12-17T08:10:00.000Z'
+  );
+  assert.deepEqual(cleared.chatMessages.map((m) => m.id), ['welcome']);
+
+  // Fresh-device chat-only push merges into 300-XP profile while preserving learnerName and notifications
+  const established = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: false,
+      xpEarned: 300,
+      learnerName: 'Sakura',
+      darkMode: true,
+      notifications: [{ id: 'n-keep', title: 'Keep', body: '', time: '1m', unread: true, icon: 'star' }],
+    },
+    null,
+    '2026-12-17T09:00:00.000Z'
+  );
+  const merged = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 0,
+      learnerName: 'Kenji',
+      darkMode: false,
+      chatMessages: [
+        { id: 'welcome', sender: 'AI', text: 'Hi', isUser: false },
+        { id: 'u-2', sender: 'You', text: 'What is てしまう?', isUser: true },
+      ],
+      notifications: [{ id: 'n-fresh', title: 'Fresh', body: '', time: 'now', unread: true, icon: 'bell' }],
+    },
+    established,
+    undefined,
+    '2026-12-17T09:05:00.000Z'
+  );
+  assert.equal(merged.xpEarned, 300);
+  assert.equal(merged.learnerName, 'Sakura');
+  assert.equal(merged.darkMode, true);
+  assert.deepEqual(merged.notifications.map((n) => n.id), ['n-keep']);
+  assert.ok(merged.chatMessages.some((m) => m.id === 'u-2'));
+});
+
+test('lastActiveDate preserves base.profile.lastActiveDate when lastStreakDate is null', () => {
+  // UTC+7 matching-base push omitting profile.lastActiveDate does not regress to earlier UTC date
+  const utcPlus7Existing = normalizeBackupPayload(
+    'default',
+    { isFreshStart: false, lastStreakDate: null, reviewsCompletedToday: 3, profile: { lastActiveDate: '2026-12-18' } },
+    null,
+    '2026-12-17T17:30:00.000Z'
+  );
+  const utcPlus7Push = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: false, lastStreakDate: null, reviewsCompletedToday: 5 },
+    utcPlus7Existing,
+    { baseUpdatedAt: utcPlus7Existing.updatedAt },
+    '2026-12-17T18:00:00.000Z'
+  );
+  assert.equal(utcPlus7Push.profile.lastActiveDate, '2026-12-18');
+  assert.equal(utcPlus7Push.reviewsCompletedToday, 5);
+
+  // UTC-8 conflict push omitting profile.lastActiveDate preserves 2026-12-17 and reviewsCompletedToday: 12
+  const utcMinus8Existing = normalizeBackupPayload(
+    'default',
+    { isFreshStart: false, lastStreakDate: null, reviewsCompletedToday: 12, profile: { lastActiveDate: '2026-12-17' } },
+    null,
+    '2026-12-18T01:00:00.000Z'
+  );
+  const utcMinus8Conflict = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: true, lastStreakDate: null, reviewsCompletedToday: 0, savedGrammarIds: ['g-1'] },
+    utcMinus8Existing,
+    undefined,
+    '2026-12-18T02:00:00.000Z'
+  );
+  assert.equal(utcMinus8Conflict.profile.lastActiveDate, '2026-12-17');
+  assert.equal(utcMinus8Conflict.reviewsCompletedToday, 12);
+});
+
+test('/api/ai/* and /api/tts/elevenlabs validate inputs, cap lengths, and share rate limiting', async () => {
+  await withServer({ AI_RATE_LIMIT_PER_MIN: '50' }, { isProduction: false }, async (baseUrl) => {
+    const post = (p: string, body: unknown) =>
+      fetch(`${baseUrl}${p}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    // /api/ai/chat validation
+    assert.equal((await post('/api/ai/chat', [])).status, 400);
+    assert.equal((await post('/api/ai/chat', { message: 123 })).status, 400);
+    assert.equal((await post('/api/ai/chat', { message: 'a'.repeat(8001) })).status, 400);
+    assert.equal((await post('/api/ai/chat', { message: 'hi', history: 'bad' })).status, 400);
+    assert.equal((await post('/api/ai/chat', { message: 'hi', apiKey: 42 })).status, 400);
+    assert.equal((await post('/api/ai/chat', { message: 'hi', model: 42 })).status, 400);
+    assert.equal((await post('/api/ai/chat', { message: 'hi', translationLang: 'x'.repeat(101) })).status, 400);
+    // Malformed history entries (null/non-string text) and prototype track names do not crash; reaches 503 missing key
+    const safeHistory = await post('/api/ai/chat', {
+      message: 'hi',
+      track: 'constructor',
+      history: [null, { sender: 'user', text: 99 }, { sender: 'user', text: 'ok' }],
+    });
+    assert.equal(safeHistory.status, 503);
+
+    // /api/ai/generate validation
+    assert.equal((await post('/api/ai/generate', [])).status, 400);
+    assert.equal((await post('/api/ai/generate', { type: 'invalid' })).status, 400);
+    assert.equal((await post('/api/ai/generate', { level: 5 })).status, 400);
+    assert.equal((await post('/api/ai/generate', { level: 'N'.repeat(101) })).status, 400);
+    assert.equal((await post('/api/ai/generate', { topic: 'T'.repeat(501) })).status, 400);
+    assert.equal((await post('/api/ai/generate', { apiKey: {} })).status, 400);
+    assert.equal((await post('/api/ai/generate', { type: 'quiz' })).status, 503);
+
+    // /api/tts/elevenlabs validation
+    assert.equal((await post('/api/tts/elevenlabs', [])).status, 400);
+    assert.equal((await post('/api/tts/elevenlabs', { text: 123 })).status, 400);
+    assert.equal((await post('/api/tts/elevenlabs', { text: 'a'.repeat(5001) })).status, 400);
+    assert.equal((await post('/api/tts/elevenlabs', { text: 'hi', voiceId: '../foo' })).status, 400);
+    assert.equal((await post('/api/tts/elevenlabs', { text: 'hi', voiceId: 'v'.repeat(129) })).status, 400);
+    assert.equal((await post('/api/tts/elevenlabs', { text: 'hi', model: 'm'.repeat(101) })).status, 400);
+    assert.equal((await post('/api/tts/elevenlabs', { text: 'hi', apiKey: 99 })).status, 400);
+    assert.equal((await post('/api/tts/elevenlabs', { text: 'hi' })).status, 400);
+  });
+
+  // /api/tts shares the same per-IP bucket as /api/ai
+  await withServer({ AI_RATE_LIMIT_PER_MIN: '1' }, { isProduction: false }, async (baseUrl) => {
+    const first = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '' }),
+    });
+    assert.equal(first.status, 400);
+    const second = await fetch(`${baseUrl}/api/tts/elevenlabs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '' }),
+    });
+    assert.equal(second.status, 429);
+  });
+});
+
+test('/api/tts/elevenlabs and /api/ai/* handle size caps, timeouts, and malformed AI JSON', async () => {
+  const originalFetch = globalThis.fetch;
+  let upstreamHandler: (url: string, init?: RequestInit) => Promise<Response> | Response = () => {
+    throw new Error('Unexpected upstream fetch');
+  };
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('http://127.0.0.1:')) {
+      return originalFetch(input, init);
+    }
+    return upstreamHandler(url, init);
+  }) as typeof fetch;
+
+  try {
+    await withServer(
+      { AI_RATE_LIMIT_PER_MIN: '50', GEMINI_API_KEY: 'test-gemini-key' },
+      { isProduction: false },
+      async (baseUrl) => {
+        const post = (p: string, body: unknown) =>
+          fetch(`${baseUrl}${p}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+
+        // TTS 200 within 10 MB returns audio/mpeg
+        upstreamHandler = (_url, init) => {
+          assert.ok(init?.signal, 'Expected AbortSignal on TTS fetch');
+          return new Response(Uint8Array.from([1, 2, 3, 4]), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          });
+        };
+        const ttsOk = await post('/api/tts/elevenlabs', { text: 'hello', apiKey: 'tts-key' });
+        assert.equal(ttsOk.status, 200);
+        assert.equal(ttsOk.headers.get('content-type'), 'audio/mpeg');
+        assert.deepEqual(Buffer.from(await ttsOk.arrayBuffer()), Buffer.from([1, 2, 3, 4]));
+
+        // TTS 502 on oversized Content-Length cancels stream without draining it
+        let declaredCancelled = false;
+        upstreamHandler = () => {
+          const stream = new ReadableStream<Uint8Array>({
+            cancel() {
+              declaredCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Length': String(10 * 1024 * 1024 + 1) },
+          });
+        };
+        const ttsTooBigHeader = await post('/api/tts/elevenlabs', { text: 'hello', apiKey: 'tts-key' });
+        assert.equal(ttsTooBigHeader.status, 502);
+        assert.equal(declaredCancelled, true);
+
+        // TTS 502 on streamed overflow without Content-Length cancels stream early
+        let chunkCancelled = false;
+        let chunksEmitted = 0;
+        upstreamHandler = () => {
+          const chunk = new Uint8Array(2 * 1024 * 1024);
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              chunksEmitted += 1;
+              controller.enqueue(chunk);
+            },
+            cancel() {
+              chunkCancelled = true;
+            },
+          }, { highWaterMark: 0 });
+          return new Response(stream, { status: 200 });
+        };
+        const ttsTooBigStream = await post('/api/tts/elevenlabs', { text: 'hello', apiKey: 'tts-key' });
+        assert.equal(ttsTooBigStream.status, 502);
+        assert.equal(chunkCancelled, true);
+        assert.equal(chunksEmitted, 6);
+
+        // TTS non-2xx with oversized error body cancels stream and falls back cleanly
+        let errCancelled = false;
+        upstreamHandler = () => {
+          const stream = new ReadableStream<Uint8Array>({
+            cancel() {
+              errCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 502,
+            headers: { 'Content-Length': String(128 * 1024) },
+          });
+        };
+        const ttsHugeErr = await post('/api/tts/elevenlabs', { text: 'hello', apiKey: 'tts-key' });
+        assert.equal(ttsHugeErr.status, 502);
+        assert.equal(errCancelled, true);
+        assert.deepEqual(await ttsHugeErr.json(), { error: 'ElevenLabs TTS error' });
+
+        // TTS 504 on TimeoutError
+        upstreamHandler = () => {
+          throw new DOMException('timed out', 'TimeoutError');
+        };
+        const ttsTimeout = await post('/api/tts/elevenlabs', { text: 'hello', apiKey: 'tts-key' });
+        assert.equal(ttsTimeout.status, 504);
+
+        // /api/ai/chat 504 on AbortError (and receives abort signal)
+        upstreamHandler = (_url, init) => {
+          assert.ok(init?.signal, 'Expected AbortSignal on Gemini fetch');
+          throw new DOMException('aborted', 'AbortError');
+        };
+        const chatTimeout = await post('/api/ai/chat', { message: 'hello' });
+        assert.equal(chatTimeout.status, 504);
+
+        // /api/ai/generate 502 when Gemini returns invalid JSON text
+        upstreamHandler = () =>
+          new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: '{bad' }] } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        const genBadJson = await post('/api/ai/generate', { type: 'flashcards' });
+        assert.equal(genBadJson.status, 502);
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
