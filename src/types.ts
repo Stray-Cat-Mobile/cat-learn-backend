@@ -33,6 +33,7 @@ export type RouteId =
   | 'profile'
   | 'settings'
   | 'srs-session'
+  | 'stage-practice'
   | 'flashcards'
   | 'tests'
   | 'daily-news'
@@ -280,6 +281,17 @@ export interface ChatMessage {
   createdAt?: string;
 }
 
+export interface StageCompletionRecord {
+  stageId: string;
+  track: TrackKey;
+  level: string;
+  stars: number;
+  bestAccuracy: number;
+  attempts: number;
+  xpEarned: number;
+  completedAt: string;
+}
+
 export interface ProfileRecord {
   id: string;
   learnerName: string;
@@ -298,6 +310,12 @@ export interface ProfileRecord {
   reviewsCompletedToday: number;
   lastActiveDate: string;
   isFreshStart: boolean;
+  completedStages?: Record<string, StageCompletionRecord>;
+  xpToday?: number;
+  dailyXpGoal?: number;
+  lastStreakDate?: string | null;
+  longestStreak?: number;
+  streakFreezes?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -337,6 +355,12 @@ export interface ProgressBackupPayload {
   hapticsEnabled: boolean;
   translationLang: TranslationLang;
   furiganaOn: boolean;
+  completedStages?: Record<string, StageCompletionRecord>;
+  xpToday?: number;
+  dailyXpGoal?: number;
+  lastStreakDate?: string | null;
+  longestStreak?: number;
+  streakFreezes?: number;
   profile?: ProfileRecord;
 }
 
