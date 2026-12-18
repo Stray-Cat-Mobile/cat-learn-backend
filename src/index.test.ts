@@ -1241,4 +1241,145 @@ test('mergeProfileBackups merges weeklyCheckins by ISO week plus chatMessages an
   );
   assert.deepEqual(freshMinorWithChat.notifications.map((n) => n.id), ['n-keep']);
   assert.deepEqual(freshMinorWithChat.chatMessages.map((m) => m.id), ['u-1', 'a-1', 'u-9']);
+
+  // Web omits profile: lastActiveDate follows lastStreakDate rather than drifting to server UTC date
+  const staleWebSameDate = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 150,
+      lastStreakDate: '2026-12-16',
+      reviewsCompletedToday: 0,
+      savedGrammarIds: ['g-bookmark'],
+    },
+    wedWithReviews,
+    { baseUpdatedAt: '2026-12-15T00:00:00.000Z' },
+    '2026-12-18T10:00:00.000Z'
+  );
+  assert.equal(staleWebSameDate.profile.lastActiveDate, '2026-12-16');
+  assert.equal(staleWebSameDate.reviewsCompletedToday, 12);
+
+  // UTC-8 evening Web push (2026-12-17 local at 2026-12-18T04:00Z) keeps 2026-12-17
+  const utcMinus8Push = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 200,
+      lastStreakDate: '2026-12-17',
+      reviewsCompletedToday: 13,
+    },
+    wedWithReviews,
+    { baseUpdatedAt: '2026-12-15T00:00:00.000Z' },
+    '2026-12-18T04:00:00.000Z'
+  );
+  assert.equal(utcMinus8Push.profile.lastActiveDate, '2026-12-17');
+  assert.equal(utcMinus8Push.reviewsCompletedToday, 13);
+
+  // UTC+7 early-morning matching-base Web push (2026-12-18 local at 2026-12-17T18:00Z) keeps 2026-12-18
+  const utcPlus7Push = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 220,
+      lastStreakDate: '2026-12-18',
+      reviewsCompletedToday: 5,
+    },
+    wedWithReviews,
+    { baseUpdatedAt: wedWithReviews.updatedAt },
+    '2026-12-17T18:00:00.000Z'
+  );
+  assert.equal(utcPlus7Push.profile.lastActiveDate, '2026-12-18');
+
+  // When both lastStreakDates are null, reviewsCompletedToday stays paired with the newer lastActiveDate
+  const legacyNoStreak = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: false,
+      lastStreakDate: null,
+      reviewsCompletedToday: 12,
+      profile: { lastActiveDate: '2026-12-10' },
+    },
+    null,
+    '2026-12-10T10:00:00.000Z'
+  );
+  const newerNullStreak = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      lastStreakDate: null,
+      reviewsCompletedToday: 0,
+      savedGrammarIds: ['g-1'],
+      profile: { lastActiveDate: '2026-12-18' },
+    },
+    legacyNoStreak,
+    undefined,
+    '2026-12-18T10:00:00.000Z'
+  );
+  assert.equal(newerNullStreak.profile.lastActiveDate, '2026-12-18');
+  assert.equal(newerNullStreak.reviewsCompletedToday, 0);
+
+  // Sole backfilled iOS past-day check-in (0 XP, null lastStreakDate) can be unchecked with matching base,
+  // stays protected without matching base, and does not overwrite established prefs/notifications on a fresh device
+  const soleBackfill = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 0,
+      streakDays: 0,
+      lastStreakDate: null,
+      dailyCheckins: [{ dateIso: '2026-12-14', completedMinutes: 10, reviewsCount: 0 }],
+    },
+    null,
+    '2026-12-16T09:00:00.000Z'
+  );
+  const blockedBackfillWipe = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: true, xpEarned: 0, streakDays: 0, lastStreakDate: null, dailyCheckins: [] },
+    soleBackfill,
+    undefined,
+    '2026-12-16T09:05:00.000Z'
+  );
+  assert.equal(blockedBackfillWipe, soleBackfill);
+
+  const uncheckedBackfill = resolveUpsertProfileBackup(
+    'default',
+    { isFreshStart: true, xpEarned: 0, streakDays: 0, lastStreakDate: null, dailyCheckins: [] },
+    soleBackfill,
+    { baseUpdatedAt: soleBackfill.updatedAt },
+    '2026-12-16T09:10:00.000Z'
+  );
+  assert.deepEqual(uncheckedBackfill.dailyCheckins, []);
+
+  const established = normalizeBackupPayload(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 300,
+      learnerName: 'Sakura',
+      darkMode: true,
+      lastStreakDate: '2026-12-16',
+      notifications: [{ id: 'n-keep', title: 'Keep', body: '', time: '1m', unread: true, icon: 'star' }],
+    },
+    null,
+    '2026-12-16T10:00:00.000Z'
+  );
+  const freshBackfillMerge = resolveUpsertProfileBackup(
+    'default',
+    {
+      isFreshStart: true,
+      xpEarned: 0,
+      learnerName: 'Kenji',
+      darkMode: false,
+      lastStreakDate: null,
+      dailyCheckins: [{ dateIso: '2026-12-14', completedMinutes: 10, reviewsCount: 0 }],
+      notifications: [{ id: 'n-welcome', title: 'Welcome', body: '', time: 'now', unread: true, icon: 'bell' }],
+    },
+    established,
+    undefined,
+    '2026-12-16T10:05:00.000Z'
+  );
+  assert.equal(freshBackfillMerge.learnerName, 'Sakura');
+  assert.equal(freshBackfillMerge.darkMode, true);
+  assert.deepEqual(freshBackfillMerge.notifications.map((n) => n.id), ['n-keep']);
+  assert.deepEqual(freshBackfillMerge.dailyCheckins.map((c) => c.dateIso), ['2026-12-14']);
 });

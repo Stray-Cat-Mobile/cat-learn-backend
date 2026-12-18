@@ -631,9 +631,7 @@ export function normalizeBackupPayload(
       : nowIso;
   const createdAt = base.profile?.createdAt || nowIso;
   const lastActiveDate =
-    typeof nested?.lastActiveDate === 'string' && nested.lastActiveDate.trim()
-      ? nested.lastActiveDate.trim()
-      : nowIso.slice(0, 10);
+    asNullableDateIso(nested?.lastActiveDate, null) ?? lastStreakDate ?? nowIso.slice(0, 10);
 
   const profile: ProfileRecord = {
     id: profileId,
@@ -1106,10 +1104,6 @@ export function mergeProfileBackups(
   const isFreshStart = Boolean(existing.isFreshStart && incoming.isFreshStart);
   const existingDate = existing.lastStreakDate || '';
   const incomingDate = incoming.lastStreakDate || '';
-  const pickActiveDate = (active: unknown, floor: string): string => {
-    const valid = asNullableDateIso(active, null) || '';
-    return valid >= floor ? valid : floor;
-  };
   let lastStreakDate: string | null;
   let lastActiveDate: string;
   let streakDays: number;
@@ -1118,28 +1112,46 @@ export function mergeProfileBackups(
   let streakFreezes: number;
   if (existingDate > incomingDate) {
     lastStreakDate = existing.lastStreakDate;
-    lastActiveDate = pickActiveDate(existing.profile?.lastActiveDate, existingDate);
+    lastActiveDate = existingDate;
     streakDays = existing.streakDays;
     xpToday = existing.xpToday;
     reviewsCompletedToday = existing.reviewsCompletedToday;
     streakFreezes = existing.streakFreezes;
   } else if (incomingDate > existingDate) {
     lastStreakDate = incoming.lastStreakDate;
-    lastActiveDate = pickActiveDate(incoming.profile?.lastActiveDate, incomingDate);
+    lastActiveDate = incomingDate;
     streakDays = incoming.streakDays;
     xpToday = incoming.xpToday;
     reviewsCompletedToday = incoming.reviewsCompletedToday;
     streakFreezes = incoming.streakFreezes;
   } else {
     lastStreakDate = incoming.lastStreakDate ?? existing.lastStreakDate;
-    const existingActive = pickActiveDate(existing.profile?.lastActiveDate, existingDate);
-    const incomingActive = pickActiveDate(incoming.profile?.lastActiveDate, existingDate);
-    const bestActive = existingActive >= incomingActive ? existingActive : incomingActive;
-    lastActiveDate = bestActive || incoming.updatedAt.slice(0, 10);
     streakDays = Math.max(existing.streakDays, incoming.streakDays);
     xpToday = Math.max(existing.xpToday, incoming.xpToday);
-    reviewsCompletedToday = Math.max(existing.reviewsCompletedToday, incoming.reviewsCompletedToday);
     streakFreezes = Math.min(existing.streakFreezes, incoming.streakFreezes);
+    if (existingDate) {
+      lastActiveDate = existingDate;
+      reviewsCompletedToday = Math.max(
+        existing.reviewsCompletedToday,
+        incoming.reviewsCompletedToday
+      );
+    } else {
+      const existingActive = asNullableDateIso(existing.profile?.lastActiveDate, null) || '';
+      const incomingActive = asNullableDateIso(incoming.profile?.lastActiveDate, null) || '';
+      if (existingActive > incomingActive) {
+        lastActiveDate = existingActive;
+        reviewsCompletedToday = existing.reviewsCompletedToday;
+      } else if (incomingActive > existingActive) {
+        lastActiveDate = incomingActive;
+        reviewsCompletedToday = incoming.reviewsCompletedToday;
+      } else {
+        lastActiveDate = existingActive || incoming.updatedAt.slice(0, 10);
+        reviewsCompletedToday = Math.max(
+          existing.reviewsCompletedToday,
+          incoming.reviewsCompletedToday
+        );
+      }
+    }
   }
 
   const currentLevelByTrack: Record<TrackKey, string> = {
@@ -1436,14 +1448,14 @@ function hasCoreProgress(p: ProgressBackupPayload): boolean {
     Object.keys(p.grammarProgress || {}).length > 0 ||
     (p.studyHistory?.length ?? 0) > 0 ||
     (p.quizAttempts?.length ?? 0) > 0 ||
-    (p.listeningProgress?.length ?? 0) > 0 ||
-    (p.dailyCheckins?.length ?? 0) > 0
+    (p.listeningProgress?.length ?? 0) > 0
   );
 }
 
 function hasProfileData(p: ProgressBackupPayload): boolean {
   return (
     hasCoreProgress(p) ||
+    (p.dailyCheckins?.length ?? 0) > 0 ||
     (p.savedGrammarIds?.length ?? 0) > 0 ||
     (p.customFlashcards?.length ?? 0) > 0 ||
     (p.customNews?.length ?? 0) > 0 ||
